@@ -2,6 +2,66 @@ This project uses [**Break Versioning**](https://www.taoensso.com/break-versioni
 
 ---
 
+# `v1.3.0-SNAPSHOT` (wip)
+
+- **Dependency**: [on Clojars](https://clojars.org/com.taoensso/tempel/versions/1.3.0-SNAPSHOT)
+- **Versioning**: [Break Versioning](https://www.taoensso.com/break-versioning)
+
+This is a **major pre-release** that adds **post-quantum algorithms**, signed encryption, and stronger defaults.
+
+It **needs Java 17+**, and its post-quantum features (incl. new default KeyChains) need OpenJDK 17.0.21+, 21.0.13+, 25.0.4+ or 27+.
+
+There are some **BREAKING** changes and data compatibility issues to review below.
+
+Its **post-quantum data formats may still change** before v1.3.0 final, so please don't use this pre-release for KeyChains or data that you can't recreate. Note that new default KeyChains include post-quantum keys.
+
+Please **test carefully** with copies of your existing data before upgrading production systems, and [report](https://github.com/taoensso/tempel/issues) any unexpected issues. Thank you! 🙏
+
+\- [Peter Taoussanis](https://www.taoensso.com)
+
+## Since `v1.2.0` (2026-12-03)
+
+### Upgrade notes
+
+**Existing KeyChains and data keep working unchanged**.
+
+Data written with existing KeyChains and default settings is still readable by v1.2, so rolling back won't strand data unless you use the new key algorithms, new default KeyChains, or signed encryption.
+
+Action is needed only if you:
+
+- Create new KeyChains with the default `:asymmetric-keypairs`: these now use post-quantum keys. They need a post-quantum JVM and Tempel v1.3+ wherever they're used, a hybrid `:backup-key` if you use one, and they write larger output. Use `{:asymmetric-keypairs [:rsa-3072 :dh-3072]}` to keep creating v1.2's KeyChains.
+- Use PBKDF2 for password encryption (the default without the optional scrypt dependency) with a `:ref-<num>-msecs` work factor: new writes take ~12x longer, so check your latency budget. Upgrade readers before writers if you set `:pbkdf-nwf-max`, or use `:ref-2000-msecs` or higher.
+- Encrypt with `:hash-algo` `:md5` or `:sha-1`: use `:sha-256` (the default), or set `:sym-cipher-algo :aes-gcm-128-v1`.
+
+**Recommended**: once everything that uses a KeyChain runs v1.3 on a post-quantum JVM, add post-quantum keys to it with the new `keychain-add-missing-recommended-keys` (see the [post-quantum guide](../../wiki/4-Post-quantum)).
+
+### BREAKING
+
+- [mod] New default KeyChains prefer post-quantum keys and need a PQ-capable JVM (17.0.21+, 21.0.13+, 25.0.4+, 27+). Output is larger. Use `:asymmetric-keypairs [:rsa-3072 :dh-3072]` for v1.2-compatible KeyChains. [[2e1c6fb](https://github.com/taoensso/tempel/commit/2e1c6fb9f79bf7e1aaf659942226f76feb011320)]
+- [mod] Default cipher is now AES-256-GCM. Writes with `:hash-algo` `:md5` or `:sha-1` need `:sha-256`, or an explicit 128-bit cipher. [[749b511](https://github.com/taoensso/tempel/commit/749b5112adbe4fd2c6efd2b4c04a1cef4e58a0c9)]
+- [mod] PBKDF2: re-baseline reference presets. `:ref-<num>-msecs` work factors use ~12x more iterations (password encryption without scrypt). Upgrade readers that set `:pbkdf-nwf-max` before writers. [[51e2c91](https://github.com/taoensso/tempel/commit/51e2c91611b630a5547effd8059a033195ca388e)]
+
+### Fixes
+
+- [fix] `keychain-freeze-public`: export public keys with non-exportable private keys. [[93b8543](https://github.com/taoensso/tempel/commit/93b85430859a52fc2ae05a1052e0bfee2b16e3e4)]
+- [fix] `keychain-add-*`: always return `:key-id` with `{:return :map}`. [[0626924](https://github.com/taoensso/tempel/commit/0626924558ae59192ec3ac2dca73501231ebd1cc)]
+- [fix] `with-min-runtime`: allow non-literal duration. [[9204a16](https://github.com/taoensso/tempel/commit/9204a166dabc2749682ae2e4133804d356c26f68)]
+- [fix] `keychain-update-priority`: require an integer from the update fn. [[7654375](https://github.com/taoensso/tempel/commit/76543755e66313b7eeff77f1849acd81df14458b)]
+- [fix] `:keypair-creator`: check that the returned keypair is complete and of the requested algorithm. [[b683c5c](https://github.com/taoensso/tempel/commit/b683c5cf85f23ba8efa80f4cfcb6842f3723ebb1)]
+- [fix] Docs: fix two docstring examples. [[76a4496](https://github.com/taoensso/tempel/commit/76a4496562ffdf7f7f79ddc14cc9479aa8cee2c8)]
+- [fix] Keys: clearer error for encoded key bytes given without a key algorithm. [[48d8b2e](https://github.com/taoensso/tempel/commit/48d8b2ec6dd801189e18c3539665914c5068f297)]
+
+### New
+
+- [new] Add post-quantum encryption and signatures: hybrid ML-KEM-768 + X25519, ML-KEM-768/1024, ML-DSA-65/87. [[d74fabc](https://github.com/taoensso/tempel/commit/d74fabc7247109465fe39baafd3e1ab17fb121ad)]
+- [new] Add hybrid signing key `:ml-dsa-65-ed25519`: ML-DSA-65 + Ed25519, unforgeable while either holds. [[8617ba9](https://github.com/taoensso/tempel/commit/8617ba99a97bee6d47aa55c46262dc5741317e7e)]
+- [new] Add signed encryption: `encrypt-signed-with-keypairs`, `decrypt-signed-with-keypairs`. [[ceb0a10](https://github.com/taoensso/tempel/commit/ceb0a10f8ba9798e209f41f5d2397bd9ef813fcd)]
+- [new] Add `:require-pq?` option to require post-quantum keys. [[b855da8](https://github.com/taoensso/tempel/commit/b855da8f0ecceb2f2b09b89d7015d0f2b6402c93)]
+- [new] `keychain-add-missing-recommended-keys`: upgrade existing KeyChains. [[78606fd](https://github.com/taoensso/tempel/commit/78606fdba0fff0191dbf142836c4cdd4d32237c3)]
+- [doc] Wiki: add post-quantum guide. [[42d43d7](https://github.com/taoensso/tempel/commit/42d43d7f6dc48ab8fcc3cb69565b4123073b1b1d)]
+
+---
+
 # `v1.2.0` (2026-12-03)
 
 - **Dependency**: [on Clojars](https://clojars.org/com.taoensso/tempel/versions/1.2.0)
@@ -15,6 +75,10 @@ Please test carefully with copies of your existing data before upgrading product
 
 \- [Peter Taoussanis](https://www.taoensso.com)
 
+## Since `v1.1.0` (2025-12-10)
+
+### Upgrade notes
+
 **Most users on default settings need no changes**. Data written with default settings is readable by v1.1 and vice versa, so rolling back won't strand data unless you use the new algorithms, `:key-pub`, or RSA keys with a non-default JCA provider (see below).
 
 Action is needed only if you:
@@ -27,7 +91,7 @@ Action is needed only if you:
 
 **Recommended** when decrypting untrusted data: enable the new opt-in `:require-hmac?` and `:pbkdf-nwf-max` options (see `*config*` docstring).
 
-## BREAKING
+### BREAKING
 
 - [mod] Require Java 17+, add Ed25519 [[147641f](https://github.com/taoensso/tempel/commit/147641ff663edd8f10ab62da8af3ccf2f2faa04a)]
 - [mod] Require explicit backup-key recovery [[4c5c025](https://github.com/taoensso/tempel/commit/4c5c0250070f20ccac043eef4c49c56e00775c34)]
@@ -36,7 +100,7 @@ Action is needed only if you:
 - [mod] Reject zero-round SHA-512 PBKDF [[9f0bcb3](https://github.com/taoensso/tempel/commit/9f0bcb3328fa154af48d41883807eec602f86461)]
 - [mod] `:ba-akm`: require a byte array [[fc15cf2](https://github.com/taoensso/tempel/commit/fc15cf2eec31304d77ffe5927ea6cd940f8032fb)]
 
-## Fixes
+### Fixes
 
 - [sec] Check envelope field sizes before allocating [[2321f80](https://github.com/taoensso/tempel/commit/2321f80c8e6a2e914edf0121190be246427dfd19)]
 - [sec] `:pbkdf-nwf :ref-5000-msecs`: fix wrong work factor [[1013203](https://github.com/taoensso/tempel/commit/1013203c89ef8460ba0c55f9fdc89c286448edb4)]
@@ -55,7 +119,7 @@ Action is needed only if you:
 - [fix] `KeyChain`s: clear error for out-of-range priorities [[7037dd4](https://github.com/taoensso/tempel/commit/7037dd49514d6b2c5d0e98ad6ed7ef1be42c425e)]
 - [fix] Fix login system examples [[27404ae](https://github.com/taoensso/tempel/commit/27404ae655938d73f906645d6790a4e401f0d091)]
 
-## New
+### New
 
 - [new] Add new key algo: `:x25519` [[7b29928](https://github.com/taoensso/tempel/commit/7b299284e1b275f230b914b4c61b55cea3f26e71)]
 - [new] Add new public-key encryption: `:x25519` [[330d557](https://github.com/taoensso/tempel/commit/330d5572585a9518dee8f95b3646810958290740)]
@@ -80,6 +144,10 @@ Please test carefully with copies of your existing data before upgrading product
 
 \- [Peter Taoussanis](https://www.taoensso.com)
 
+## Since `v1.1.0` (2025-12-10)
+
+### Upgrade notes
+
 **Most users on default settings need no changes**. Data written with default settings is readable by v1.1 and vice versa, so rolling back won't strand data unless you use the new algorithms, `:key-pub`, or RSA keys with a non-default JCA provider (see below).
 
 Action is needed only if you:
@@ -92,7 +160,7 @@ Action is needed only if you:
 
 **Recommended** when decrypting untrusted data: enable the new opt-in `:require-hmac?` and `:pbkdf-nwf-max` options (see `*config*` docstring).
 
-## BREAKING
+### BREAKING
 
 - [mod] Require Java 17+, add Ed25519 [[147641f](https://github.com/taoensso/tempel/commit/147641ff663edd8f10ab62da8af3ccf2f2faa04a)]
 - [mod] Require explicit backup-key recovery [[4c5c025](https://github.com/taoensso/tempel/commit/4c5c0250070f20ccac043eef4c49c56e00775c34)]
@@ -101,7 +169,7 @@ Action is needed only if you:
 - [mod] Reject zero-round SHA-512 PBKDF [[9f0bcb3](https://github.com/taoensso/tempel/commit/9f0bcb3328fa154af48d41883807eec602f86461)]
 - [mod] `:ba-akm`: require a byte array [[fc15cf2](https://github.com/taoensso/tempel/commit/fc15cf2eec31304d77ffe5927ea6cd940f8032fb)]
 
-## Fixes
+### Fixes
 
 - [sec] Check envelope field sizes before allocating [[2321f80](https://github.com/taoensso/tempel/commit/2321f80c8e6a2e914edf0121190be246427dfd19)]
 - [sec] `:pbkdf-nwf :ref-5000-msecs`: fix wrong work factor [[1013203](https://github.com/taoensso/tempel/commit/1013203c89ef8460ba0c55f9fdc89c286448edb4)]
@@ -120,7 +188,7 @@ Action is needed only if you:
 - [fix] `KeyChain`s: clear error for out-of-range priorities [[7037dd4](https://github.com/taoensso/tempel/commit/7037dd49514d6b2c5d0e98ad6ed7ef1be42c425e)]
 - [fix] Fix login system examples [[27404ae](https://github.com/taoensso/tempel/commit/27404ae655938d73f906645d6790a4e401f0d091)]
 
-## New
+### New
 
 - [new] Add new key algo: `:x25519` [[7b29928](https://github.com/taoensso/tempel/commit/7b299284e1b275f230b914b4c61b55cea3f26e71)]
 - [new] Add new public-key encryption: `:x25519` [[330d557](https://github.com/taoensso/tempel/commit/330d5572585a9518dee8f95b3646810958290740)]

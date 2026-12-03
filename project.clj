@@ -1,4 +1,4 @@
-(defproject com.taoensso/tempel "1.2.0"
+(defproject com.taoensso/tempel "1.3.0-SNAPSHOT"
   :author "Peter Taoussanis <https://www.taoensso.com>"
   :description "Data security framework for Clojure"
   :url "https://www.taoensso.com/tempel"
