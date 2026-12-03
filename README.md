@@ -1,5 +1,5 @@
 <a href="https://www.taoensso.com/clojure" title="More stuff by @ptaoussanis at www.taoensso.com"><img src="https://www.taoensso.com/open-source.png" alt="Taoensso open source" width="340"/></a>  
-[**API**][cljdoc] | [**Wiki**][GitHub wiki] | [Slack][] | Latest release: [v1.2.0](../../releases/tag/v1.2.0) (2026-12-03)
+[**API**][cljdoc] | [**Wiki**][GitHub wiki] | [Slack][] | Latest releases: [v1.2.0](../../releases/tag/v1.2.0) (2026-12-03) / [v1.3.0-alpha1](../../releases/tag/v1.3.0-alpha1) (2026-12-06)
 
 [![Clj tests][Clj tests SVG]][Clj tests URL]
 [![Graal tests][Graal tests SVG]][Graal tests URL]
