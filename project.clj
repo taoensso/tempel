@@ -10,12 +10,13 @@
   :test-paths ["test" #_"src"]
 
   :dependencies
-  [[com.taoensso/encore "3.172.1"]]
+  [[com.taoensso/encore "3.173.1"]]
 
   :profiles
   {;; :default [:base :system :user :provided :dev]
-   :provided {:dependencies [[org.clojure/clojure "1.12.7"]]}
-   :c1.12    {:dependencies [[org.clojure/clojure "1.12.7"]]}
+   :provided {:dependencies [[org.clojure/clojure "1.12.8"]]}
+   :c1.13    {:dependencies [[org.clojure/clojure "1.13.0-alpha11"]]}
+   :c1.12    {:dependencies [[org.clojure/clojure "1.12.8"]]}
    :c1.11    {:dependencies [[org.clojure/clojure "1.11.4"]]}
    :c1.10    {:dependencies [[org.clojure/clojure "1.10.3"]]}
 
@@ -48,6 +49,6 @@
    ;; "build-once" ["do" ["clean"] ["cljsbuild" "once"]]
    "deploy-lib"    ["do" #_["build-once"] ["deploy" "clojars"] ["install"]]
 
-   "test-clj"     ["with-profile" "+c1.12:+c1.11:+c1.10" "test"]
-   ;; "test-cljs" ["with-profile" "+c1.12" "cljsbuild"         "test"]
+   "test-clj"     ["with-profile" "+c1.13:+c1.12:+c1.11:+c1.10" "test"]
+   ;; "test-cljs" ["with-profile" "+c1.13:+c1.12" "cljsbuild"   "test"]
    "test-all"     ["do" ["clean"] ["test-clj"] #_["test-cljs"]]})

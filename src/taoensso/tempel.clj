@@ -39,7 +39,7 @@
   (remove-ns 'taoensso.tempel)
   (:api (enc/interns-overview)))
 
-(enc/assert-min-encore-version [3 172 1])
+(enc/assert-min-encore-version [3 173 1])
 
 ;;;; TODO
 ;; - Consider including something like Signal's "Double Ratchet" work?
