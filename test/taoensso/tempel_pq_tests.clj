@@ -467,3 +467,19 @@
              (is (some? (f-dec (write f-enc k768)  k768  pq)) "Control")
              (is (some? (f-dec (write f-enc k1024) k1024 {})) "Without `:require-pq?`")
              (is (throws? :ex-info "Embedded key copy" (f-dec (write f-enc k1024) k1024 pq))))))])))
+
+(deftest _keychain-add-missing-recommended-keys
+  (when (every? jca? ["ML-KEM-768" "ML-DSA-65" "ML-KEM-1024" "ML-DSA-87"])
+    (let [rec    {:asymmetric-keypairs [:dh-3072 :ml-kem-768-x25519 :ml-dsa-65]}
+          add    (fn [kc & [opts]] (tempel/keychain-add-missing-recommended-keys kc (merge rec opts)))
+          cnt    (as-ba "cnt")
+          writes #(mapv (comp :key-algo tempel/public-data)
+                    [(tempel/encrypt-with-1-keypair cnt %) (tempel/sign cnt %)])
+          strong (tempel/keychain {:asymmetric-keypairs [:ml-kem-1024 :ml-dsa-87]})
+          mixed  (add strong {:asymmetric-keypairs [:rsa-3072 :dh-3072 :ml-kem-768-x25519 :ml-dsa-65]})
+          staged (tempel/keychain {:asymmetric-keypairs [:ml-kem-768 :rsa-3072 :dh-3072]})
+          both   (tempel/keychain {:asymmetric-keypairs [:ml-kem-1024 :ml-kem-768]})]
+      [(is (= [:ml-kem-1024 :ml-dsa-87] (writes mixed)) "New compatibility keys do not displace PQ")
+       (is (identical? mixed (add mixed)))
+       (is (= [:rsa-3072 :ml-dsa-65] (writes (add staged))) "Existing staged keys retain priority")
+       (is (identical? both (add both {:asymmetric-keypairs [:ml-kem-768 :ml-kem-1024]})))])))

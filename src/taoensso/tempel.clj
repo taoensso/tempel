@@ -76,6 +76,7 @@
   keys/keychain-decrypt
   keys/keychain-add-symmetric-key
   keys/keychain-add-asymmetric-keypair
+  keys/keychain-add-missing-recommended-keys
   keys/keychain-update-priority
   keys/keychain-normalize-priorities
   keys/keychain-remove
@@ -273,13 +274,13 @@
 
     `:symmetric-keys`
       Symmetric keys to add to new `KeyChain`s.
-      See `keychain` for details.
+      See `keychain`, `keychain-add-missing-recommended-keys` for details.
 
       Default: a single random symmetric key.
 
     `:asymmetric-keypairs`
       Asymmetric keypairs to add to new `KeyChain`s.
-      See `keychain` for details.
+      See `keychain`, `keychain-add-missing-recommended-keys` for details.
 
       Default:
         - A single new `:rsa-3072` keypair, and

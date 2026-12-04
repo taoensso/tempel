@@ -24,6 +24,21 @@
     (is (java.util.Arrays/equals content ^bytes (tempel/signed (field :signed) pub
                                                   {:ba-content content :return :ba-content})))))
 
+(deftest upgrade-v1-2-0-keychain
+  (when (pq-jvm?)
+    (let [field   (fixture-bytes "v1.2.0.edn")
+          content (.getBytes "Tempel v1.2.0 fixture" "UTF-8")
+          ba-key  (byte-array (range 32))
+          persist #(tempel/keychain-decrypt (tempel/keychain-encrypt % {:key-sym ba-key}) {:key-sym ba-key})
+          kc      (persist (tempel/keychain-add-missing-recommended-keys (tempel/keychain-decrypt (field :private) {:key-sym ba-key})
+                             {:asymmetric-keypairs [:dh-3072 :ml-kem-768-x25519 :ml-dsa-65]}))
+          pub     (tempel/keychain-thaw-public (tempel/keychain-freeze-public kc))
+          algo    #(:key-algo (tempel/public-data %))]
+      [(is (= [:x25519 :ed25519] (map (comp :key-algo @kc) ["1" "2"])) "Existing ids kept")
+       (is (java.util.Arrays/equals content ^bytes (tempel/decrypt-with-1-keypair (field :encrypted) kc)))
+       (is (java.util.Arrays/equals content ^bytes (tempel/signed (field :signed) pub {:ba-content content :return :ba-content})))
+       (is (= [:ml-kem-768-x25519 :ml-dsa-65] [(algo (tempel/encrypt-with-1-keypair content pub)) (algo (tempel/sign content kc))]))])))
+
 (deftest read-independent-ml-kem-envelope
   ;; OpenSSL ML-KEM. 768: Python HKDF/AES-KW, Go AES-GCM. 1024: Node.js.
   (doseq [kem [:ml-kem-768 :ml-kem-1024]
