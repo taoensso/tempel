@@ -10,7 +10,7 @@ Whenever you use cryptographic libraries/frameworks (including Tempel), please *
 
 # Setup
 
-Tempel v1.2+ requires **Java 17+**.
+Tempel v1.2+ requires **Java 17+**. Since v1.3, the default `KeyChain` also needs a JVM with [post-quantum support](./4-Post-quantum#jvm-requirements) (OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+), or use the [classical recipe](./4-Post-quantum#keychain-recipes).
 
 Add the [relevant dependency](../#latest-releases) to your project:
 
@@ -112,8 +112,8 @@ Eval a `KeyChain` to get some basic info about it:
 
 ```clojure
 alice-keychain
-;; => KeyChain[{:n-sym 1, :n-prv 2, :n-pub 2, :secret? true} 0x424af8e5]
-;; => 1 symmetric key, 2 private keys, 2 public keys
+;; => #taoensso.tempel.KeyChain[{:n-sym 1, :n-prv 3, :n-pub 3, :secret? true} 0x424af8e5]
+;; => 1 symmetric key, 3 private keys, 3 public keys
 ;; Note that this `KeyChain` contains secret data (private keys)!
 ```
 
@@ -122,16 +122,18 @@ Deref a `KeyChain` to get detailed info about it:
 ```clojure
 @alice-keychain
 ;; =>
-;; {"1" {:key-algo :symmetric, :priority 0, :key-sym ChainKey, :length 32},
-;;  "2" {:key-algo :rsa-3072,  :priority 1, :key-prv ChainKey, :key-pub ChainKey[]},
-;;  "3" {:key-algo :dh-3072,   :priority 2, :key-prv ChainKey, :key-pub ChainKey[]}}
+;; {"1" {:key-algo :symmetric,         :priority 0, :key-sym ChainKey, :length 32},
+;;  "2" {:key-algo :dh-3072,           :priority 1, :key-prv ChainKey, :key-pub ChainKey[]},
+;;  "3" {:key-algo :ml-kem-768-x25519, :priority 2, :key-prv ChainKey, :key-pub ChainKey[]},
+;;  "4" {:key-algo :ml-dsa-65-ed25519, :priority 3, :key-prv ChainKey, :key-pub ChainKey[]}}
 ```
 
 Note that Alice's `KeyChain` contains:
 
 - 1x 256 bit symmetric key
-- 1x 3072 bit RSA keypair (private + public)
-- 1x 3072 but DH  keypair (private + public)
+- 1x 3072 bit DH keypair (private + public)
+- 1x ML-KEM-768 + X25519 hybrid keypair ([post-quantum](./4-Post-quantum), for encryption)
+- 1x ML-DSA-65 + Ed25519 hybrid keypair ([post-quantum](./4-Post-quantum), for signing)
 
 It's not important to understand yet what any of that means. These are reasonable defaults that'll work well together to support the entire Tempel API. Each key/pair was randomly and securely generated when we called `tempel/keychain`, based on the options present in `tempel/*config*`.
 
@@ -151,14 +153,14 @@ We can always retrieve Alice's public keys, even without her password:
 
 ```clojure
 (tempel/public-data alice-encrypted-keychain)
-;; => {:kind :encrypted-keychain, :version 1, :keychain #taoensso.tempel.keys.KeyChain[{:n-pub 2 :secret? false} 0x659d9061]}
+;; => {:kind :encrypted-keychain, :version 1, :keychain #taoensso.tempel.KeyChain[{:n-pub 3, :secret? false} 0x659d9061], :has-hmac? true}
 ```
 
 And if we have her password, we can get back everything:
 
 ```clojure
 (tempel/keychain-decrypt alice-encrypted-keychain {:password "Alice's secret password"})
-;; => KeyChain[{:n-sym 1, :n-prv 2, :n-pub 2, :secret? true} 0x8534bd]
+;; => #taoensso.tempel.KeyChain[{:n-sym 1, :n-prv 3, :n-pub 3, :secret? true} 0x8534bd]
 ```
 
 Equality works as you'd expect for `KeyChain`s:
@@ -193,9 +195,12 @@ Tempel's API is small, easy to use, easy to browse, and has extensive beginner-o
 | ---- | ---- | ---- |
 | [`encrypt-with-password`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-password) | [`decrypt-with-password`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-with-password) | Encrypt & decrypt data with the same password.
 | [`encrypt-with-symmetric-key`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-symmetric-key) | [`decrypt-with-symmetric-key`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-with-symmetric-key) | Encrypt & decrypt data with the same `KeyChain` or byte[].
-| [`encrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-1-keypair) | [`decrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-1-keypair) | Encrypt data with recipient's public `KeyChain`. Only the recipient can decrypt.
-| [`encrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-2-keypairs) | [`decrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-2-keypairs) | Encrypt data with sender's private `KeyChain` and recipient's public `KeyChain`. Either party can decrypt.
+| [`encrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-1-keypair) | [`decrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-with-1-keypair) | Encrypt data with receiver's public `KeyChain`. Only the receiver can decrypt.
+| [`encrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-2-keypairs) | [`decrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-with-2-keypairs) | Encrypt data with sender's private `KeyChain` and receiver's public `KeyChain`. Either party can decrypt.
+| [`encrypt-signed-with-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-signed-with-keypairs) | [`decrypt-signed-with-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-signed-with-keypairs) | Encrypt data signed by sender's private `KeyChain` for receiver's public `KeyChain`. The receiver and (by default) the sender can decrypt, verifying who wrote it and for whom.
 | [`sign`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#sign) | [`signed`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#signed) | Sign data, and verify signed data. Useful for proving ownership, detecting tampering, etc.
+
+For private delivery to a receiver, use `encrypt-with-1-keypair`. When Bob needs to verify that Alice wrote the message for him, use `encrypt-signed-with-keypairs` (Alice can reopen the same message by default). Both use [post-quantum](./4-Post-quantum) keys by default. `encrypt-with-2-keypairs` (where either participant could have written a message) is classical only.
 
 ### Supporting utils
 
@@ -206,6 +211,7 @@ Miscellaneous stuff that's used less frequently:
 | [`public-data`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#public-data)                                         | Return any public (unencrypted) data associated with encrypted data. |
 | [`keychain-add-symmetric-key`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#keychain-add-symmetric-key)           | Add symmetric key/s to a `KeyChain`.                                 |
 | [`keychain-add-asymmetric-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#keychain-add-asymmetric-keypair) | Add asymmetric keypair/s to a `KeyChain`.                            |
+| [`keychain-add-missing-recommended-keys`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#keychain-add-missing-recommended-keys) | Upgrade a `KeyChain` to current recommendations (e.g. add PQ keys). |
 | [`keychain-remove`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#keychain-remove)                                 | Remove key/s from a `KeyChain`.                                      |
 | [`keychain-update-priority`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#keychain-update-priority)               | Update priority of key/s in a `KeyChain`.                            |
 
@@ -217,3 +223,5 @@ Miscellaneous stuff that's used less frequently:
 ## What next
 
 See the [examples](./2-Examples) for task-oriented ideas!
+
+Upgrading from v1.2 or earlier? See [post-quantum](./4-Post-quantum#migrating-existing-keychains-and-data) for migrating existing `KeyChain`s and data.
