@@ -15,6 +15,10 @@ jobs:
       matrix:
         java: ['17', '21']
         os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - {java: '25', os: ubuntu-latest} # 25.0.2: can't read seed-format PQ keys, so no PQ
+          - {java: '25', version: '25i-latest', os: ubuntu-latest} # Latest innovation release, with PQ
+          - {java: '25.0.4', distribution: graalvm, os: ubuntu-latest} # Oracle GraalVM: PQ needs our reflect-config
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -22,7 +26,8 @@ jobs:
       - uses: graalvm/setup-graalvm@f70bc8032f90a104502824a54bcb94b6f01715bc # v1.6.8
         with:
           java-version: ${{ matrix.java }}
-          distribution: graalvm-community
+          version: ${{ matrix.version }}
+          distribution: ${{ matrix.distribution || 'graalvm-community' }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: DeLaGuardo/setup-clojure@6d46099eae24853c33c0482f2bb54edf4f1a4c74 # 13.7.0

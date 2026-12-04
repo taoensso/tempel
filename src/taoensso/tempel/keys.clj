@@ -15,10 +15,11 @@
 
 (enc/declare-remote
   taoensso.tempel/get-opts+
-  taoensso.tempel/encrypt-with-1-keypair
-  taoensso.tempel/decrypt-with-1-keypair)
+  taoensso.tempel/encrypt-1kp  ; Private, call via var
+  taoensso.tempel/decrypt-1kp) ; Private, call via var
 
 (alias 'core 'taoensso.tempel)
+(declare get-ckeys-asym-cipher keychain? keychain-ckeys)
 
 ;;;; Backup keys
 
@@ -27,22 +28,43 @@
   This is a 1kp-encrypted copy of `ba-key1`, the (post-AKM!) key from which
   final `ba-key2` will be derived:
     1. (hmac ba-key0 + AKM, etc.) -> `ba-key1`
-    2. (1kp-decrypt ?ba-ekey1b)   -> `ba-key1`"
-  [ba-key1 encrypt-opts]
-  (let [{:keys [backup-key backup-opts]} encrypt-opts]
-    (when backup-key
-      (let [backup-opts
-            (let [base-opts
-                  (->
-                    encrypt-opts
-                    (dissoc :ba-aad :ba-akm) ; Per-call only, global `:ba-akm` still applies
-                    (assoc  :embed-hmac? false :scheme :auto))]
-              (assoc (core/get-opts+ base-opts backup-opts)
-                :backup-key nil :backup-opts nil))] ; Incl. global, prevent recursion
-        (try
-          (core/encrypt-with-1-keypair (have enc/bytes? ba-key1) backup-key backup-opts)
-          (catch Throwable t
-            (truss/ex-info! "Failed to enable backup key support during encryption" {} t)))))))
+    2. (1kp-decrypt ?ba-ekey1b)   -> `ba-key1`
+
+  Data with ML-KEM `?primary-key-algo` needs an ML-KEM backup key at least as
+  strong, and hybrid if the primary is (no downgrade), see `impl/ml-kem-backup?`.
+  Uses the highest-priority such key from a backup `KeyChain`."
+  ([ba-key1 encrypt-opts                  ] (get-backup-key-for-encryption ba-key1 encrypt-opts nil))
+  ([ba-key1 encrypt-opts ?primary-key-algo]
+   (let [{:keys [backup-key backup-opts]} encrypt-opts
+         ml-kem-primary (when (impl/ml-kem? ?primary-key-algo) ?primary-key-algo)
+         backup-ok?     #(impl/ml-kem-backup? ml-kem-primary %)]
+     (when backup-key
+       (let [backup-opts
+             (let [base-opts
+                   (->
+                     encrypt-opts
+                     (dissoc :ba-aad :ba-akm) ; Per-call only, global `:ba-akm` still applies
+                     (assoc  :embed-hmac? false :scheme :auto))]
+               (assoc (core/get-opts+ base-opts backup-opts)
+                 :backup-key nil :backup-opts nil)) ; Incl. global, prevent recursion
+
+             fail! (fn [t] (truss/ex-info! "Failed to enable backup key support during encryption" {} t))
+             ckey-pub ; Resolve once so that we use exactly the key we check
+             (try
+               (or
+                 (when (and ml-kem-primary (keychain? backup-key))
+                   (some #(when (backup-ok? (get @% :key-algo)) %)
+                     (keychain-ckeys backup-key [:asym-cipher :key-pub])))
+                 (get-ckeys-asym-cipher backup-key))
+               (catch Throwable t (fail! t)))]
+
+         (when (and ml-kem-primary (not (backup-ok? (get @ckey-pub :key-algo))))
+           (truss/ex-info! "ML-KEM data needs an ML-KEM `:backup-key` at least as strong as the primary key (hybrid for hybrid)"
+             {:primary-key-algo ml-kem-primary, :backup-key-algo (get @ckey-pub :key-algo)}))
+
+         (try
+           (#'core/encrypt-1kp :backup-key (have enc/bytes? ba-key1) ckey-pub backup-opts)
+           (catch Throwable t (fail! t))))))))
 
 (defn get-backup-key-for-decryption
   "Returns nil (=> decrypt with primary key), or backup copy of `ba-key1`.
@@ -78,15 +100,23 @@
                 :backup-key nil :backup-opts nil
                 :return :ba-content))]
         (try
-          (core/decrypt-with-1-keypair ?ba-ekey1b backup-key backup-opts)
+          (#'core/decrypt-1kp :backup-key ?ba-ekey1b backup-key backup-opts)
           (catch Throwable t
-            (if-not (get (ex-data t) :missing-hmac?) ; Legacy CBC backup copy
-              (truss/ex-info! "Failed to decrypt embedded backup key" {} t)
-              (truss/ex-info!
-                (str "Missing HMAC in embedded backup key copy (legacy CBC data). "
-                  "Decrypt with the primary key/password and re-encrypt, or for trusted "
-                  "offline recovery use `:backup-opts {:ignore-hmac? true}`.")
-                {} t))))))))
+            (let [{:keys [missing-hmac? ml-kem?]} (ex-data t)]
+              (enc/cond
+                (not missing-hmac?) (truss/ex-info! "Failed to decrypt embedded backup key" {} t)
+                ml-kem?
+                (truss/ex-info!
+                  (str "Missing HMAC in embedded ML-KEM backup key copy: always required, "
+                    "so the data is corrupt or was modified.")
+                  {} t)
+
+                :else ; Legacy CBC backup copy
+                (truss/ex-info!
+                  (str "Missing HMAC in embedded backup key copy (legacy CBC data). "
+                    "Decrypt with the primary key/password and re-encrypt, or for trusted "
+                    "offline recovery use `:backup-opts {:ignore-hmac? true}`.")
+                  {} t)))))))))
 
 ;;;; ChainKey
 
@@ -148,6 +178,9 @@
         :let [key-algo* (.-key-algo ^ChainKey x-key)]
         (and ?key-algo (not= key-algo* ?key-algo))
         (fail! (truss/ex-info "Unexpected `ChainKey` :key-algo value" {:expected ?key-algo, :actual key-algo*}))
+
+        :if-let [t (when ?needs (truss/throws (impl/key-algo! key-algo* ?needs)))]
+        (fail! t)
 
         :let [key-id* (.-?key-id ^ChainKey x-key)]
         (and ?key-id (not= key-id* ?key-id))
@@ -348,7 +381,7 @@
 (defn ^:public keychain-add-asymmetric-keypair
   "Produces a ?new `KeyChain` that contains the given asymmetric keypair.
 
-  `x-keypair` may be: ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519},
+  `x-keypair` may be an algorithm keyword (see `keypair-create`),
   a `java.security.KeyPair`, or a map with {:keys [key-prv key-pub]}.
 
   New keys will by default get top priority, override with `:priority` option.
@@ -385,6 +418,7 @@
         _ (when (and generated? (not (and key-prv key-pub (impl/key-algo= x-keypair key-algo))))
             (truss/ex-info! (str "`:keypair-creator` didn't return a complete `" x-keypair "` keypair")
               {:key-algo {:requested x-keypair, :returned key-algo}}))
+        _ (when-not key-algo (truss/ex-info! "Unsupported asymmetric keypair" {}))
 
         key-id (have string? (or key-id (mkc-next-key-id @keychain)))
         kc1 keychain
@@ -997,7 +1031,8 @@
     `:password`   - String, char[], or UTF-8 byte[]       as with `encrypt-with-password`
     `:key-sym`    - `KeyChain` (see `keychain`) or byte[] as with `encrypt-with-symmetric-key`
     `:key-pub`    - `KeyChain` or `KeyPair`               as with `encrypt-with-1-keypair`
-                    (decrypt with `:key-prv`)
+                    (decrypt with `:key-prv`). With an ML-KEM key the outer
+                    envelope also uses its profile (see `encrypt-with-1-keypair`).
 
     `:ba-aad`     - See `help:aad`
     `:ba-akm`     - See `help:akm`
@@ -1036,6 +1071,11 @@
         _ (have? some? hash-algo sym-cipher-algo)
         _ (max-1-key! password key-sym key-pub)
 
+        ?ckey-pub (when key-pub (get-ckeys-asym-cipher key-pub)) ; Resolve once
+        ?key-algo (when ?ckey-pub (get @?ckey-pub :key-algo))
+        ml-kem?   (impl/ml-kem? ?key-algo)
+        [hash-algo sym-cipher-algo] (if ml-kem? (impl/ml-kem-profile hash-algo sym-cipher-algo) [hash-algo sym-cipher-algo])
+
         embed-hmac? true ; Public keys are outside the AEAD ciphertext.
         sck       (impl/as-symmetric-cipher-kit sym-cipher-algo)
         ba-iv     (impl/rand-ba impl/min-iv-len)
@@ -1059,12 +1099,12 @@
           key-pub
           (let [ba-key0 (impl/rand-ba impl/default-sym-key-len)]
             {:ba-key1   (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
-             :?ba-ekey0 (core/encrypt-with-1-keypair ba-key0 key-pub (ekey0-opts opts+))})
+             :?ba-ekey0 (#'core/encrypt-1kp :keychain ba-key0 ?ckey-pub (ekey0-opts opts+))})
 
           :else
           (truss/ex-info! error-msg-need-key {}))
 
-        ?ba-ekey1b (get-backup-key-for-encryption ba-key1 opts+)
+        ?ba-ekey1b (get-backup-key-for-encryption ba-key1 opts+ ?key-algo)
         {:keys [ba-kc-prv ba-kc-pub]} (keychain-freeze keychain)
 
         ba-cnt ; Private content
@@ -1173,13 +1213,13 @@
             ehmac*          (impl/read-ehmac*        in bais ba-ekc)
             _               (df/read-resv!           in)
 
-            _ (impl/ehmac-required! ehmac* ignore-hmac? true)
-
+            ml-kem-algo  (df/ml-kem-envelope? ?ba-ekey0) ; Primary key-algo
+            _            (when ml-kem-algo (impl/ml-kem-profile! hash-algo sym-cipher-algo))
+            _            (when (and ml-kem-algo key-prv) (impl/require-ml-kem! ml-kem-algo))
             hmac-pass!
-            (fn [ba-key1]
-              (if (or ignore-hmac? (impl/ehmac-pass? ehmac* ba-ekc hash-algo ba-key1 ba-iv))
-                ba-key1
-                (truss/ex-info! impl/error-msg-bad-ehmac {})))
+            (impl/ehmac-checker ehmac* ba-ekc hash-algo ba-iv ignore-hmac?
+              true
+              (when (or ml-kem-algo (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b))) :ml-kem))
 
             sck (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ?ba-key1b (get-backup-key-for-decryption ?ba-ekey1b opts opts+ [password key-sym key-prv])
@@ -1227,7 +1267,7 @@
               key-prv
               (try
                 (let [ba-ekey0 (have ?ba-ekey0)
-                      ba-key0  (core/decrypt-with-1-keypair ba-ekey0 key-prv (ekey0-opts opts+))
+                      ba-key0  (#'core/decrypt-1kp :keychain ba-ekey0 key-prv (ekey0-opts opts+))
                       ba-key1  (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
                       ba-key1  (hmac-pass!  ba-key1)
                       ba-key2  (impl/derive-ba-key2 hash-algo ba-key1 ba-iv)]

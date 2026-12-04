@@ -30,12 +30,12 @@
 ;;
 ;; ✓ hash-algo        - #{:md5 :sha-1 :sha-256 :sha-512}
 ;; ✓ sym-cipher-algo  - #{:aes-gcm :aes-cbc :chacha20-poly1305}
-;; ✓ asym-cipher-algo - #{:rsa-oaep-sha-256-mgf1 :ecies-x25519-v1}
-;; ✓ sig-algo         - #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519}
+;; ✓ asym-cipher-algo - #{:rsa-oaep-sha-256-mgf1 :ecies-x25519-v1 :ml-kem-<n>-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1}
+;; ✓ sig-algo         - #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}
 ;;
 ;; ✓ ka-algo          - #{:dh :ecdh :xdh}
-;; ✓ kf-algo          - #{:rsa :dh :ec :xdh :eddsa}
-;; ✓ key-algo         - #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :symmetric}
+;; ✓ kf-algo          - #{:rsa :dh :ec :xdh :eddsa :ml-kem :ml-dsa}
+;; ✓ key-algo         - #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n> :symmetric}
 ;; ✓ key-type         - #{:sym :pub :prv}
 ;; ✓ key-capability   - #{:ka :sig :sym-cipher :asym-cipher}
 
@@ -452,13 +452,16 @@
        :rsa :rsa-<nbits>
        :dh  :dh-<nbits>
        :ec  :ec-<curve>
-       :x25519 :ed25519}}))
+       :x25519 :ed25519
+       :ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87}}))
 
 (defn key-algo-info
-  "Returns ?{:keys [kf-algo ka-algo sig-algo cipher-algo, asymmetric? symmetric? wild?]}.
+  "Returns ?{:keys [kf-algo ka-algo sig-algo cipher-algo, asymmetric? symmetric? wild? pq-level hybrid-kem?]}.
 
   Capabilities exist iff {:keys [ka-algo sig-algo sym-cipher-algo asym-cipher-algo]} do.
-  These specify the default algo for each corresponding capability."
+  These specify the default algo for each corresponding capability.
+  `pq-level` exists only for post-quantum algos (NIST security category).
+  `hybrid-kem?` marks ML-KEM combined with a classical KEM (same `kf-algo` family)."
   [key-algo]
   (case key-algo
     :symmetric {:symmetric?  true, :sym-cipher-algo :aes-gcm-128-v1}
@@ -498,6 +501,14 @@
      :sig-algo    :ed25519
      :asymmetric? true}
 
+    :ml-kem-768  {:kf-algo :ml-kem, :asymmetric? true, :pq-level 3, :asym-cipher-algo :ml-kem-768-aes-kw-v1}
+    :ml-kem-1024 {:kf-algo :ml-kem, :asymmetric? true, :pq-level 5, :asym-cipher-algo :ml-kem-1024-aes-kw-v1}
+    :ml-kem-768-x25519
+    {:kf-algo :ml-kem, :asymmetric? true, :pq-level 3, :hybrid-kem? true, :asym-cipher-algo :ml-kem-768-x25519-aes-kw-v1}
+
+    :ml-dsa-65   {:kf-algo :ml-dsa, :asymmetric? true, :pq-level 3, :sig-algo :ml-dsa-65}
+    :ml-dsa-87   {:kf-algo :ml-dsa, :asymmetric? true, :pq-level 5, :sig-algo :ml-dsa-87}
+
     #_(key-algo-unknown! key-algo)
     nil))
 
@@ -524,9 +535,9 @@
            (case need
              :symmetric?       (truss/ex-info! "Unexpected key algorithm: need symmetric type"            {:key-algo         key-algo, :type {:actual :asymmetric, :expected :symmetric}})
              :asymmetric?      (truss/ex-info! "Unexpected key algorithm: need asymmetric type"           {:key-algo         key-algo, :type {:actual :symmetric,  :expected :asymmetric}})
-             :sig-algo         (truss/ex-info! "Unexpected key algorithm: need signature support"         {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :ec-<curve> :ed25519}}})
+             :sig-algo         (truss/ex-info! "Unexpected key algorithm: need signature support"         {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :ec-<curve> :ed25519 :ml-dsa-<n>}}})
              :ka-algo          (truss/ex-info! "Unexpected key algorithm: need key agreement support"     {:key-algo {:given key-algo, :expected #{:dh-<nbits>  :ec-<curve> :x25519}}})
-             :asym-cipher-algo (truss/ex-info! "Unexpected key algorithm: need asymmetric cipher support" {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :x25519}}})
+             :asym-cipher-algo (truss/ex-info! "Unexpected key algorithm: need asymmetric cipher support" {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :x25519 :ml-kem-<n> :ml-kem-768-x25519}}})
              (do               (truss/ex-info! "Unexpected key algorithm: doesn't meet need"              {:key-algo         key-algo, :need need})))))
        key-algo)
 
@@ -549,6 +560,177 @@
 (comment
   [(key-algo= :rsa      :rsa-1024)
    (key-algo= :rsa-1024 :rsa-2048)])
+
+;;;; Post-quantum keys
+
+(defn- pq-pset
+  "Returns JCA parameter set name, for a hybrid KEM that of its ML-KEM component."
+  ^String [key-algo]
+  (case key-algo
+    (:ml-kem-768 :ml-kem-768-x25519) "ML-KEM-768"
+    :ml-kem-1024 "ML-KEM-1024"
+    :ml-dsa-65   "ML-DSA-65"
+    :ml-dsa-87   "ML-DSA-87"))
+
+(defn ml-kem?
+  "Returns true iff given `key-algo` or `asym-cipher-algo` is ML-KEM,
+  incl. hybrid (`:ml-kem-768-x25519`)."
+  [x]
+  (contains?
+    #{:ml-kem-768           :ml-kem-1024           :ml-kem-768-x25519
+      :ml-kem-768-aes-kw-v1 :ml-kem-1024-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1}
+    x))
+
+(defn hybrid-kem? "Returns true iff given `key-algo` is a hybrid KEM."
+  [key-algo] (boolean (get (key-algo-info key-algo) :hybrid-kem?)))
+
+(defn ml-dsa? "Returns true iff given `key-algo` or `sig-algo` is ML-DSA."
+  [x] (contains? #{:ml-dsa-65 :ml-dsa-87} x))
+
+(defn ml-kem-backup?
+  "Returns true iff `backup-key-algo` is ML-KEM and may protect another copy
+  of the key for data with `?primary-key-algo`. For an ML-KEM primary: with
+  at least the primary's strength, and hybrid if the primary is (else
+  breaking ML-KEM alone would expose hybrid data)."
+  [?primary-key-algo backup-key-algo]
+  (boolean
+    (when (ml-kem? backup-key-algo)
+      (or (not (ml-kem? ?primary-key-algo))
+        (and
+          (>= (long (get (key-algo-info backup-key-algo)   :pq-level))
+              (long (get (key-algo-info ?primary-key-algo) :pq-level)))
+          (or (hybrid-kem? backup-key-algo) (not (hybrid-kem? ?primary-key-algo))))))))
+
+(def ^:private pq-jvm-remedy "Upgrade the JDK (OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+).")
+
+(def ^:private pq-jvm?_
+  "True iff the JVM reads seed-format ML-DSA and ML-KEM private keys (older
+  PQ-capable JVMs only read the expanded form, so could disagree about a key)."
+  (delay
+    (let [hex #(.parseHex (java.util.HexFormat/of) %)
+          ok? ; Zero seed is a valid key
+          (fn [^String pset prefix n]
+            (try
+              (.generatePrivate (java.security.KeyFactory/getInstance pset)
+                (java.security.spec.PKCS8EncodedKeySpec. (bytes/ba-join (hex prefix) (byte-array n))))
+              true
+              (catch Exception _ false)))]
+      (and
+        (ok? "ML-DSA-65"  "3034020100300b060960864801650304031204228020" 32)
+        (ok? "ML-KEM-768" "3054020100300b060960864801650304040204428040" 64)))))
+
+(defn- pq-jca! [key-algo f]
+  (let [pset (pq-pset key-algo)
+        fail!
+        (fn [t]
+          (truss/ex-info!
+            (str "Key algorithm `" key-algo "` needs JVM support for " pset ": this JVM lacks ML-KEM/ML-DSA, "
+              "or can't read their seed-format private keys. " pq-jvm-remedy)
+            {:key-algo key-algo, :java-version (enc/java-version)} t))]
+    (if-not @pq-jvm?_
+      (fail! nil)
+      (try
+        (f pset)
+        (catch java.security.NoSuchAlgorithmException t (fail! t))))))
+
+;; AOT code can move between JVMs. Check that the interface exists at run
+;; time, and use a direct call when available at build time (native images).
+(let [^Class api (try (Class/forName "java.security.AsymmetricKey") (catch ClassNotFoundException _ nil))
+      get-params
+      (when api
+        (enc/compile-if java.security.AsymmetricKey
+          (fn [key] (.getParams ^java.security.AsymmetricKey key))
+          (let [m (.getMethod api "getParams" (make-array Class 0))]
+            (fn [key] (.invoke m key (object-array 0))))))]
+  (defn- key-params-name [key]
+    (when (and api (.isInstance api key))
+      (let [p (get-params key)]
+        (when (instance? java.security.spec.NamedParameterSpec p)
+          (.getName ^java.security.spec.NamedParameterSpec p))))))
+
+(defn- pq-key-algo [^java.security.Key key]
+  (when-let [algos (case (.getAlgorithm key)
+                     "ML-KEM"      [:ml-kem-768 :ml-kem-1024]
+                     "ML-KEM-768"  [:ml-kem-768]
+                     "ML-KEM-1024" [:ml-kem-1024]
+                     "ML-DSA"      [:ml-dsa-65 :ml-dsa-87]
+                     "ML-DSA-65"   [:ml-dsa-65]
+                     "ML-DSA-87"   [:ml-dsa-87]
+                     nil)]
+    (if-let [name (key-params-name key)]
+      (some #(when (= name (pq-pset %)) %) algos)
+      (some
+        (fn [algo]
+          (try
+            ;; The parameter-specific factory checks the set. translateKey can
+            ;; try to convert an expanded-only private key back into a seed.
+            (.getKeySpec (java.security.KeyFactory/getInstance (pq-pset algo)) key
+              (if (instance? java.security.PrivateKey key)
+                java.security.spec.PKCS8EncodedKeySpec java.security.spec.X509EncodedKeySpec))
+            algo
+            (catch java.security.NoSuchAlgorithmException    _ nil) ; Set without JVM support
+            (catch java.security.spec.InvalidKeySpecException _ nil)))
+        algos))))
+
+;; Hybrid `:ml-kem-768-x25519` keys hold 2 dedicated JCA keys (never reused
+;; elsewhere). For encodings see `df/reference-data-formats`.
+
+(let [hex #(.parseHex (java.util.HexFormat/of) %)]
+  (def ^:private ^bytes spki-ml-kem-768 (hex "308204b2300b0609608648016503040402038204a100")) ; + 1184 bytes
+  (def ^:private ^bytes spki-x25519     (hex "302a300506032b656e032100")))                   ; +   32 bytes
+
+(defn- spki-raw
+  "Returns raw public key byte[] from DER SubjectPublicKeyInfo with given prefix, or throws."
+  ^bytes [^bytes prefix ^long len ^bytes spki]
+  (let [n (alength prefix)]
+    (if (and spki (== (alength spki) (+ n len)) (java.util.Arrays/equals spki 0 n prefix 0 n))
+      (java.util.Arrays/copyOfRange spki n (+ n len))
+      (truss/ex-info! "Unexpected public key encoding" {:length (when spki (alength spki))}))))
+
+(deftype HybridKemPub [^java.security.PublicKey ml-kem ^java.security.PublicKey x25519]
+  java.security.PublicKey
+  (getAlgorithm [_] "ML-KEM-768-X25519")
+  (getFormat    [_] "RAW")
+  (getEncoded   [_]
+    (bytes/ba-join
+      (spki-raw spki-ml-kem-768 1184 (.getEncoded ml-kem))
+      (spki-raw spki-x25519     32   (.getEncoded x25519))))
+
+  Object
+  (toString [_] "ML-KEM-768-X25519 public key")
+  (hashCode [this] (java.util.Arrays/hashCode (.getEncoded this))) ; Canonical, provider-independent
+  (equals   [this o]
+    (and (instance? HybridKemPub o)
+      (java.util.Arrays/equals (.getEncoded this) (.getEncoded ^HybridKemPub o)))))
+
+;; `x25519-pub`: raw X25519 public key, needed for decapsulation. Derived from
+;; `x25519`, never encoded.
+(deftype HybridKemPrv [^java.security.PrivateKey ml-kem ^java.security.PrivateKey x25519 ^bytes x25519-pub]
+  java.security.PrivateKey
+  (getAlgorithm [_] "ML-KEM-768-X25519")
+  (getFormat    [_] "Tempel")
+  (getEncoded   [_]
+    (when-let [ba-ml-kem (.getEncoded ml-kem)]
+      (when-let [ba-x25519 (.getEncoded x25519)]
+        (bytes/with-out [out] [8 ba-ml-kem ba-x25519]
+          (bytes/write-dynamic-ba out ba-ml-kem)
+          (bytes/write-dynamic-ba out ba-x25519)))))
+
+  Object
+  (toString [_] "ML-KEM-768-X25519 private key") ; No secrets
+  (hashCode [_] (java.util.Arrays/hashCode x25519-pub)) ; Canonical, non-secret
+  (equals   [_ o]
+    (and (instance? HybridKemPrv o)
+      (= ml-kem (.-ml-kem ^HybridKemPrv o))
+      (= x25519 (.-x25519 ^HybridKemPrv o)))))
+
+(defn- hybrid-keypair
+  "Returns `java.security.KeyPair` with hybrid keys from given fresh component keypairs."
+  ^java.security.KeyPair [^java.security.KeyPair kp-ml-kem ^java.security.KeyPair kp-x25519]
+  (java.security.KeyPair.
+    (HybridKemPub. (.getPublic  kp-ml-kem) (.getPublic  kp-x25519))
+    (HybridKemPrv. (.getPrivate kp-ml-kem) (.getPrivate kp-x25519)
+      (spki-raw spki-x25519 32 (.getEncoded (.getPublic kp-x25519))))))
 
 ;;;;
 
@@ -581,7 +763,8 @@
 
   (defn- as-keypair-generator
     "Returns `java.security.KeyPairGenerator`, or throws.
-    Takes `key-algo` ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519}."
+    Takes `key-algo` ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-dsa-<n>},
+    or `:ml-kem-768-x25519` (for its ML-KEM component)."
     ^java.security.KeyPairGenerator [key-algo]
     (case key-algo
       ;; :rsa-1024  @kpg-rsa-1024_
@@ -601,19 +784,29 @@
       :x25519       (kpg-get "XDH"   java.security.spec.NamedParameterSpec/X25519)
       :ed25519      (kpg-get "EdDSA" java.security.spec.NamedParameterSpec/ED25519)
 
+      (:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87)
+      (pq-jca! key-algo (fn [pset] (kpg-get pset (java.security.spec.NamedParameterSpec. pset))))
+
       (truss/unexpected-arg! key-algo
-        {:expected #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519}
+        {:expected #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
          :context  `as-keypair-generator}))))
 
 (defn ^:public keypair-create
   "Generates and returns a new `java.security.KeyPair` for given
-  `key-algo` ∈ #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec-<curve> :x25519 :ed25519}.
+  `key-algo` ∈ #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec-<curve> :x25519 :ed25519
+                 :ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87}.
+
+  `:ml-kem-768-x25519` is a hybrid of ML-KEM-768 and X25519 (both freshly
+  generated), confidential while either holds.
+  ML-KEM and ML-DSA keys need JVM support, see `keychain`.
 
   Slow! Consider instead using `keypair-creator`."
   (^java.security.KeyPair [key-algo needs] (keypair-create (key-algo! key-algo needs)))
   (^java.security.KeyPair [key-algo      ]
    (let [kpg (as-keypair-generator key-algo)]
-     (.generateKeyPair kpg))))
+     (if (hybrid-kem? key-algo)
+       (hybrid-keypair (.generateKeyPair kpg) (keypair-create :x25519))
+       (.generateKeyPair kpg)))))
 
 (defn ^:public keypair-creator
   "Returns a stateful (fn keypair-get [key-algo]) like `keypair-create` that
@@ -754,6 +947,13 @@
              :context  `keypair-info-named}))]
     {:key-algo key-algo}))
 
+(defn- keypair-info-pq [^java.security.Key x]
+  (when-let [key-algo (pq-key-algo x)]
+    (pq-jca! key-algo identity) ; Refuse keys this JVM couldn't use or reload
+    (cond
+      (instance? java.security.PrivateKey x) {:key-algo key-algo, :key-prv x}
+      (instance? java.security.PublicKey  x) {:key-algo key-algo, :key-pub x})))
+
 (extend-protocol IKeyPair
   java.security.interfaces.RSAPrivateKey (-keypair-info [x] (assoc (keypair-info-rsa x) :key-prv x))
   java.security.interfaces.RSAPublicKey  (-keypair-info [x] (assoc (keypair-info-rsa x) :key-pub x))
@@ -765,19 +965,24 @@
   java.security.interfaces.XECPublicKey  (-keypair-info [x] (assoc (keypair-info-named (.getParams x)) :key-pub x))
   java.security.interfaces.EdECPrivateKey (-keypair-info [x] (assoc (keypair-info-named (.getParams x)) :key-prv x))
   java.security.interfaces.EdECPublicKey  (-keypair-info [x] (assoc (keypair-info-named (.getParams x)) :key-pub x))
+  HybridKemPrv (-keypair-info [x] {:key-algo :ml-kem-768-x25519, :key-prv x})
+  HybridKemPub (-keypair-info [x] {:key-algo :ml-kem-768-x25519, :key-pub x})
   java.security.KeyPair
   (-keypair-info [x]
     (let [{key-algo-prv :key-algo, :as info-prv} (-keypair-info (.getPrivate x))
           {key-algo-pub :key-algo, :as info-pub} (-keypair-info (.getPublic  x))]
 
-      (if (and key-algo-prv key-algo-pub (not= key-algo-prv key-algo-pub))
+      (if (and (not= key-algo-prv key-algo-pub)
+            (or (and key-algo-prv key-algo-pub)
+                (and (.getPrivate x) (.getPublic x)
+                  (some #(get (key-algo-info %) :pq-level) [key-algo-prv key-algo-pub]))))
         (truss/ex-info! "Unmatched `java.security.KeyPair` algorithms"
-          {:key-algos {:private key-algo-prv, :public key-algo-prv}})
+          {:key-algos {:private key-algo-prv, :public key-algo-pub}})
 
         (merge info-prv info-pub))))
 
   nil    (-keypair-info [_] nil)
-  Object (-keypair-info [_] nil))
+  Object (-keypair-info [x] (keypair-info-pq x))) ; PQ keys have no specific interfaces
 
 (comment
   (keypair-info (java.security.KeyPair. nil nil))
@@ -817,7 +1022,8 @@
 
   (defn- as-key-factory
     "Returns `java.security.KeyFactory`, or throws.
-    Takes `key-algo` ∈ #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec-<curve> :x25519 :ed25519}."
+    Takes `key-algo` ∈ #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-dsa-<n>},
+    or `:ml-kem-768-x25519` (for its ML-KEM component)."
     ^java.security.KeyFactory
     [key-algo]
     (case key-algo
@@ -826,10 +1032,42 @@
       (:ec :ec-secp256r1 :ec-secp384r1 :ec-secp521r1) (.get tl:kf-ec)
       :x25519                                         (.get tl:kf-xdh)
       :ed25519                                        (.get tl:kf-ed)
+      (:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87)
+      (pq-jca! key-algo (fn [pset] (java.security.KeyFactory/getInstance ^String pset)))
 
       (truss/unexpected-arg! key-algo
-        {:expected #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec :ec-<curve> :x25519 :ed25519}
+        {:expected #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
          :context  `as-key-factory}))))
+
+(defn- x25519-from-raw ^java.security.PublicKey [^bytes ba-raw]
+  (.generatePublic (as-key-factory :x25519)
+    (java.security.spec.X509EncodedKeySpec. (bytes/ba-join spki-x25519 ba-raw))))
+
+(defn- decode-hybrid-pub
+  "Returns `HybridKemPub` from canonical byte[], see `df/reference-data-formats`."
+  [^java.security.KeyFactory kf-ml-kem ^bytes ba]
+  (when-not (== (alength ba) (+ 1184 32))
+    (truss/ex-info! "Unexpected ML-KEM-768-X25519 public key length" {:length (alength ba)}))
+  (HybridKemPub.
+    (.generatePublic kf-ml-kem
+      (java.security.spec.X509EncodedKeySpec. (bytes/ba-join spki-ml-kem-768 (java.util.Arrays/copyOf ba 1184))))
+    (x25519-from-raw (java.util.Arrays/copyOfRange ba 1184 (+ 1184 32)))))
+
+(declare key-shared-create)
+(let [ba-base-point (doto (byte-array 32) (aset-byte 0 9))] ; u = 9
+  (defn- decode-hybrid-prv
+    "Returns `HybridKemPrv` from Tempel byte[], see `df/reference-data-formats`."
+    [^java.security.KeyFactory kf-ml-kem ^bytes ba]
+    (bytes/with-in [in bais] ba
+      (let [decode #(.generatePrivate ^java.security.KeyFactory %1 (java.security.spec.PKCS8EncodedKeySpec. ^bytes %2))
+            ml-kem (decode kf-ml-kem                  (df/read-dynamic-ba in))
+            x25519 (decode (as-key-factory :x25519) (df/read-dynamic-ba in))]
+        (if (and (zero? (.available bais))
+              (= (keypair-algo ml-kem) :ml-kem-768)
+              (= (keypair-algo x25519) :x25519))
+          (HybridKemPrv. ml-kem x25519 ; Derive public key: X25519(k, 9)
+            (key-shared-create :xdh :x25519 x25519 (x25519-from-raw ba-base-point)))
+          (truss/ex-info! "Unexpected ML-KEM-768-X25519 private key encoding" {}))))))
 
 (let [decode-prv (fn [^java.security.KeyFactory kf ba-prv] (.generatePrivate kf (java.security.spec.PKCS8EncodedKeySpec. ba-prv)))
       decode-pub (fn [^java.security.KeyFactory kf ba-pub] (.generatePublic  kf (java.security.spec.X509EncodedKeySpec.  ba-pub)))]
@@ -863,11 +1101,12 @@
             (truss/ex-info! "Can't use encoded key bytes without their key algorithm: give a `KeyPair` or `java.security.Key`, or add the bytes to a `KeyChain` with `:key-algo`" {})
 
             (enc/bytes? x-key)
-            (let [kf (as-key-factory ?key-algo)]
+            (let [kf      (as-key-factory ?key-algo)
+                  hybrid? (hybrid-kem? ?key-algo)]
               (try
                 (if private?
-                  (decode-prv kf x-key)
-                  (decode-pub kf x-key))
+                  (if hybrid? (decode-hybrid-prv kf x-key) (decode-prv kf x-key))
+                  (if hybrid? (decode-hybrid-pub kf x-key) (decode-pub kf x-key)))
                 (catch Throwable t
                   (fail! t {:error :decode-failure}))))
 
@@ -938,8 +1177,6 @@
         {:expected #{:rsa-oaep-sha-256-mgf1}
          :context  `as-asymmetric-cipher}))))
 
-(declare key-shared-create)
-
 (let [ba-label (as-ba "Tempel ECIES X25519 v1")
       ba-iv    (byte-array 12) ; Zero IV is safe since each `ba-kek` is single-use
       sck      (as-symmetric-cipher-kit :aes-gcm-256-v1)]
@@ -973,32 +1210,199 @@
             ba-kek     (ecies-x25519-kek (key-shared-create :xdh :x25519 key-prv ba-eph-pub) ba-eph-pub)]
         (sck-decrypt sck ba-iv ba-kek ba-ecnt nil)))))
 
+;; Tempel receiver wrapper using the RFC 9936 key derivation and wrap:
+;; [ML-KEM-<n> or hybrid encapsulation][AES-256-KW (RFC 3394) of 32-byte key0 (40 bytes)]
+
+(enc/compile-if javax.crypto.KEM
+  (defn require-ml-kem! ^javax.crypto.KEM [key-algo]
+    (pq-jca! key-algo (fn [pset] (javax.crypto.KEM/getInstance ^String pset))))
+  ;; AOT on older Java 17 must still allow ML-KEM on a newer runtime.
+  (defn require-ml-kem! [key-algo]
+    (try
+      (let [kem (Class/forName "javax.crypto.KEM")]
+        (pq-jca! key-algo
+          (fn [pset] (clojure.lang.Reflector/invokeStaticMethod kem "getInstance" (object-array [pset])))))
+      (catch ClassNotFoundException t
+        (truss/ex-info! (str (pq-pset key-algo) " needs JVM support for javax.crypto.KEM. " pq-jvm-remedy)
+          {:key-algo key-algo, :java-version (enc/java-version)} t)))))
+
+(defn- kem-encapsulate [key-algo key-pub]
+  (let [e (.encapsulate (.newEncapsulator (require-ml-kem! key-algo) ^java.security.PublicKey key-pub (srng)))]
+    [(.getEncoded ^javax.crypto.SecretKey (.key e)) (.encapsulation e)]))
+
+(defn- kem-decapsulate ^bytes [key-algo key-prv ^bytes ba-enc]
+  (.getEncoded ^javax.crypto.SecretKey
+    (.decapsulate (.newDecapsulator (require-ml-kem! key-algo) ^java.security.PrivateKey key-prv) ba-enc)))
+
+;; Hybrid KEM, as composite ML-KEM `id-MLKEM768-X25519-SHA3-256` (draft-ietf-lamps-pq-composite-kem-24
+;; §3, X-Wing's combiner). Encapsulation: [ML-KEM-768 (1088 bytes)][ephemeral X25519 public key (32 bytes)].
+
+(let [ba-label (byte-array (mapv unchecked-byte [0x5c 0x2e 0x2f 0x2f 0x5e 0x5c])) ; "\.//^\"
+      combine
+      (fn [ss-ml-kem ss-x25519 ct-x25519 pk-x25519]
+        (let [md (java.security.MessageDigest/getInstance "SHA3-256")]
+          (doseq [ba [ss-ml-kem ss-x25519 ct-x25519 pk-x25519 ba-label]] (.update md ^bytes ba))
+          (.digest md)))]
+
+  (defn- hybrid-encapsulate [^HybridKemPub key-pub]
+    (let [[ss-ml-kem ct-ml-kem] (kem-encapsulate :ml-kem-768-x25519 (.-ml-kem key-pub))
+          kp-eph    (keypair-create :x25519)
+          ct-x25519 (spki-raw spki-x25519 32 (.getEncoded (.getPublic kp-eph)))
+          pk-x25519 (spki-raw spki-x25519 32 (.getEncoded ^java.security.PublicKey (.-x25519 key-pub)))
+          ss-x25519 (key-shared-create :xdh :x25519 kp-eph (.-x25519 key-pub))]
+      [(combine ss-ml-kem ss-x25519 ct-x25519 pk-x25519) (bytes/ba-join ct-ml-kem ct-x25519)]))
+
+  (defn- hybrid-decapsulate ^bytes [^HybridKemPrv key-prv ^bytes ba-enc]
+    (let [ct-ml-kem (java.util.Arrays/copyOf      ba-enc 1088)
+          ct-x25519 (java.util.Arrays/copyOfRange ba-enc 1088 (+ 1088 32))
+          ss-ml-kem (kem-decapsulate :ml-kem-768-x25519 (.-ml-kem key-prv) ct-ml-kem)
+          ss-x25519 (key-shared-create :xdh :x25519 (.-x25519 key-prv) (x25519-from-raw ct-x25519))]
+      (combine ss-ml-kem ss-x25519 ct-x25519 (.-x25519-pub key-prv)))))
+
+(let [enc-len (fn [key-algo] (case key-algo :ml-kem-768 1088 :ml-kem-1024 1568 :ml-kem-768-x25519 (+ 1088 32))) ; Encapsulation bytes
+      kw-len  40
+
+      ;; DER CMSORIforKEMOtherInfo (RFC 9629 §5): SEQUENCE {id-aes256-wrap (absent params),
+      ;; kekLength 32, ukm [0] EXPLICIT OCTET STRING <ukm>}, short-form lengths
+      der-info
+      (fn [^String ukm]
+        (let [ba-ukm (as-ba ukm), n (alength ba-ukm)]
+          (assert (<= n 107))
+          (bytes/ba-join
+            (byte-array (mapv unchecked-byte [0x30 (+ n 20) 0x30 0x0B 0x06 0x09 0x60 0x86 0x48 0x01 0x65 0x03 0x04 0x01 0x2D
+                                              0x02 0x01 0x20 0xA0 (+ n 2) 0x04 n]))
+            ba-ukm)))
+
+      ;; UKM binds each wrap to the role chosen by its use site.
+      ;; Ordinary message UKM is unchanged for interop.
+      role-infos ; {<key-algo> {<role> <info>}}
+      (into {}
+        (for [key-algo [:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519]
+              :let [ukm (str "Tempel " (.toUpperCase (name key-algo) java.util.Locale/ROOT) " v1")]] ; E.g. "Tempel ML-KEM-768 v1"
+          [key-algo
+           {:message    (der-info ukm)
+            :backup-key (der-info (str ukm " backup-key"))
+            :keychain   (der-info (str ukm " keychain"))}]))
+
+      role-info
+      (fn [key-algo role]
+        (or (get-in role-infos [key-algo role])
+          (truss/unexpected-arg! role
+            {:expected (set (keys (get role-infos :ml-kem-768)))
+             :context  `ml-kem-role})))
+
+      kek ; HKDF-SHA-256 (RFC 5869), zero salt, 1 block
+      (fn [ba-info ba-ss] (hmac :sha-256 (hmac :sha-256 (byte-array 32) ba-ss) ba-info (byte-array [1])))
+
+      aes-kw
+      (fn [mode ba-kek ba-in]
+        (let [c (javax.crypto.Cipher/getInstance "AES/KW/NoPadding")]
+          (.init    c (int mode) (javax.crypto.spec.SecretKeySpec. ^bytes ba-kek "AES"))
+          (.doFinal c ^bytes ba-in)))]
+
+  (defn ml-kem-wrap-len! [key-algo ^bytes ba-wrapped]
+    (let [expected (+ (long (enc-len key-algo)) kw-len)
+          actual   (alength ba-wrapped)]
+      (when-not (== actual expected)
+        (truss/ex-info! "Unexpected ML-KEM wrapper length"
+          {:key-algo key-algo, :length {:actual actual, :expected expected}}))))
+
+  (defn- encrypt-ml-kem ^bytes [key-algo role key-pub ^bytes ba-key0]
+    (let [ba-info (role-info key-algo role)
+          n-enc   (enc-len  key-algo)]
+      (when-not (== (alength ba-key0) 32)
+        (truss/ex-info! "ML-KEM cipher only wraps 32-byte keys" {:length (alength ba-key0)}))
+      (let [[ba-ss ^bytes ba-enc]
+            (if (hybrid-kem? key-algo)
+              (hybrid-encapsulate key-pub)
+              (kem-encapsulate    key-algo key-pub))]
+        (when-not (== (alength ba-enc) (long n-enc))
+          (truss/ex-info! "Unexpected ML-KEM encapsulation length" {:key-algo key-algo, :length (alength ba-enc)}))
+        (bytes/ba-join ba-enc (aes-kw javax.crypto.Cipher/ENCRYPT_MODE (kek ba-info ba-ss) ba-key0)))))
+
+  (defn- decrypt-ml-kem ^bytes [key-algo role key-prv ^bytes ba-wrapped]
+    (let [ba-info (role-info key-algo role)
+          n-enc   (long (enc-len key-algo))]
+      (ml-kem-wrap-len! key-algo ba-wrapped)
+      (let [ba-enc (java.util.Arrays/copyOfRange ba-wrapped 0 (int n-enc))
+            ba-ss
+            (if (hybrid-kem? key-algo)
+              (hybrid-decapsulate key-prv ba-enc)
+              (kem-decapsulate    key-algo key-prv ba-enc))]
+        (aes-kw javax.crypto.Cipher/DECRYPT_MODE (kek ba-info ba-ss)
+          (java.util.Arrays/copyOfRange ba-wrapped (int n-enc) (int (+ n-enc kw-len))))))))
+
+(def ^:private pq-sym-cipher-algos "256-bit AEAD" #{:aes-gcm-256-v1 :chacha20-poly1305-v1})
+
+(defn ml-kem-profile
+  "Returns [hash-algo sym-cipher-algo] for Tempel's ML-KEM content profile:
+  `:sha-256` or `:sha-512`, and a 256-bit AEAD cipher. Weaker known algos
+  are upgraded (to `:sha-256`, `:aes-gcm-256-v1`), others returned as given."
+  [hash-algo sym-cipher-algo]
+  [(case hash-algo (:md5 :sha-1) :sha-256 hash-algo)
+   (case sym-cipher-algo (:aes-gcm-128-v1 :aes-gcm-192-v1 :aes-cbc-128-v1-deprecated :aes-cbc-256-v1-deprecated) :aes-gcm-256-v1 sym-cipher-algo)])
+
+(defn ml-kem-profile!
+  "Throws unless given envelope algos match Tempel's ML-KEM profile.
+  Arity 2 checks only the content algos."
+  ([hash-algo sym-cipher-algo]
+   (when-not (and (contains? pq-sym-cipher-algos sym-cipher-algo) (contains? #{:sha-256 :sha-512} hash-algo))
+     (truss/ex-info! "Unexpected algorithms for ML-KEM data"
+       {:hash-algo hash-algo, :sym-cipher-algo sym-cipher-algo})))
+
+  ([key-algo asym-cipher-algo hash-algo sym-cipher-algo]
+   (when-not (and (ml-kem? key-algo) (= asym-cipher-algo (get (key-algo-info key-algo) :asym-cipher-algo)))
+     (truss/ex-info! "Unexpected algorithms for ML-KEM data"
+       {:key-algo key-algo, :asym-cipher-algo asym-cipher-algo}))
+   (ml-kem-profile! hash-algo sym-cipher-algo)))
+
+(defn- asym-cipher-key!
+  "Returns key's algo, or throws unless `asym-cipher-algo` is its cipher."
+  [asym-cipher-algo key]
+  (let [key-algo (keypair-algo key)]
+    (if (= asym-cipher-algo (get (key-algo-info key-algo) :asym-cipher-algo))
+      key-algo
+      (truss/ex-info! "Unexpected asymmetric cipher algorithm for key"
+        {:asym-cipher-algo asym-cipher-algo, :key-algo key-algo}))))
+
 (defn encrypt-asymmetric
-  "Takes `asym-cipher-algo` ∈ #{:rsa-oaep-sha-256-mgf1 :ecies-x25519-v1}.
+  "Takes `asym-cipher-algo` ∈ #{:rsa-oaep-sha-256-mgf1 :ecies-x25519-v1 :ml-kem-<n>-aes-kw-v1
+                                :ml-kem-768-x25519-aes-kw-v1}.
   RSA content length is limited by public key length, so generally used
-  only to encrypt a random key for a symmetric cipher."
-  ^bytes [asym-cipher-algo key-algo key-pub ba-content]
-  (let [key-pub (as-key-pub key-algo [:asymmetric? :asym-cipher-algo] key-pub)]
-    (case asym-cipher-algo
-      :ecies-x25519-v1 (encrypt-ecies-x25519 key-pub ba-content)
-      (let [cipher (as-asymmetric-cipher asym-cipher-algo)]
-        (.init    cipher javax.crypto.Cipher/ENCRYPT_MODE key-pub rsa-oaep-params (srng))
-        (.doFinal cipher ba-content)))))
+  only to encrypt a random key for a symmetric cipher.
+  ML-KEM (incl. hybrid) only wraps 32-byte keys.
+
+  `role` binds an ML-KEM wrap to its use, chosen by the use site (never from
+  opts): #{:message :backup-key :keychain}."
+  (^bytes [asym-cipher-algo key-algo key-pub ba-content] (encrypt-asymmetric asym-cipher-algo key-algo key-pub ba-content nil))
+  (^bytes [asym-cipher-algo key-algo key-pub ba-content role]
+   (let [key-pub  (as-key-pub key-algo [:asymmetric? :asym-cipher-algo] key-pub)
+         key-algo (asym-cipher-key! asym-cipher-algo key-pub)]
+     (case asym-cipher-algo
+       :ecies-x25519-v1 (encrypt-ecies-x25519 key-pub ba-content)
+       (:ml-kem-768-aes-kw-v1 :ml-kem-1024-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1) (encrypt-ml-kem key-algo role key-pub ba-content)
+       (let [cipher (as-asymmetric-cipher asym-cipher-algo)]
+         (.init    cipher javax.crypto.Cipher/ENCRYPT_MODE key-pub rsa-oaep-params (srng))
+         (.doFinal cipher ba-content))))))
 
 (defn decrypt-asymmetric
-  "Takes `asym-cipher-algo` ∈ #{:rsa-oaep-sha-256-mgf1 :ecies-x25519-v1}."
-  ^bytes [asym-cipher-algo key-algo key-prv ba-encrypted-content]
-  (let [key-prv (as-key-prv key-algo [:asymmetric? :asym-cipher-algo] key-prv)]
-    (case asym-cipher-algo
-      :ecies-x25519-v1 (decrypt-ecies-x25519 key-prv ba-encrypted-content)
-      (let [cipher  (as-asymmetric-cipher asym-cipher-algo)
-            decrypt (fn [^java.security.spec.AlgorithmParameterSpec params]
-                      (.init    cipher javax.crypto.Cipher/DECRYPT_MODE key-prv params)
-                      (.doFinal cipher ba-encrypted-content))]
-        (try
-          (decrypt rsa-oaep-params)
-          (catch javax.crypto.BadPaddingException e
-            (try (decrypt rsa-oaep-params-bc) (catch javax.crypto.BadPaddingException _ (throw e)))))))))
+  "Takes `asym-cipher-algo` as `encrypt-asymmetric`.
+  Needs the `role` used to encrypt, see `encrypt-asymmetric`."
+  (^bytes [asym-cipher-algo key-algo key-prv ba-encrypted-content] (decrypt-asymmetric asym-cipher-algo key-algo key-prv ba-encrypted-content nil))
+  (^bytes [asym-cipher-algo key-algo key-prv ba-encrypted-content role]
+   (let [key-prv  (as-key-prv key-algo [:asymmetric? :asym-cipher-algo] key-prv)
+         key-algo (asym-cipher-key! asym-cipher-algo key-prv)]
+     (case asym-cipher-algo
+       :ecies-x25519-v1 (decrypt-ecies-x25519 key-prv ba-encrypted-content)
+       (:ml-kem-768-aes-kw-v1 :ml-kem-1024-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1) (decrypt-ml-kem key-algo role key-prv ba-encrypted-content)
+       (let [cipher  (as-asymmetric-cipher asym-cipher-algo)
+             decrypt (fn [^java.security.spec.AlgorithmParameterSpec params]
+                       (.init    cipher javax.crypto.Cipher/DECRYPT_MODE key-prv params)
+                       (.doFinal cipher ba-encrypted-content))]
+         (try
+           (decrypt rsa-oaep-params)
+           (catch javax.crypto.BadPaddingException e
+             (try (decrypt rsa-oaep-params-bc) (catch javax.crypto.BadPaddingException _ (throw e))))))))))
 
 ;;;; Asymmetric ciphers using 2 keypairs
 ;; Note that >2 party key-agreement is possible, but impractical since it
@@ -1072,7 +1476,7 @@
 
   (defn- as-signature
     "Returns `java.security.Signature` or throws.
-    Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519}."
+    Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}."
     ^java.security.Signature [sig-algo]
     (case sig-algo
       :sha-256-rsa     (.get tl:sig-sha-256-rsa)
@@ -1082,22 +1486,32 @@
       :sha-256-ecdsa   (.get tl:sig-sha-256-ecdsa)
       :sha-512-ecdsa   (.get tl:sig-sha-512-ecdsa)
       :ed25519         (.get tl:sig-ed25519)
+      (:ml-dsa-65 :ml-dsa-87) (pq-jca! sig-algo (fn [pset] (java.security.Signature/getInstance ^String pset))) ; Pure, empty context
       (truss/unexpected-arg! sig-algo
-        {:expected #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519}
+        {:expected #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}
          :context  `as-signature}))))
+
+(let [ba-ml-dsa-65-prefix (as-ba "Tempel ML-DSA-65 v1")
+      ba-ml-dsa-87-prefix (as-ba "Tempel ML-DSA-87 v1")]
+  (defn- signature-update [^java.security.Signature sig sig-algo ba-content]
+    (case sig-algo ; Domain separation
+      :ml-dsa-65 (.update sig ^bytes ba-ml-dsa-65-prefix)
+      :ml-dsa-87 (.update sig ^bytes ba-ml-dsa-87-prefix)
+      nil)
+    (.update sig ^bytes ba-content)))
 
 (defn signature-create
   "Returns the signature created by signing the given content with the
   given private key.
 
-  Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519}."
+  Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}."
   ^bytes [sig-algo key-algo signer-key-prv ba-content]
   (let [sig            (as-signature sig-algo)
         signer-key-prv (as-key-prv key-algo [:asymmetric? :sig-algo] signer-key-prv)]
 
-    (.initSign sig signer-key-prv (srng))
-    (.update   sig ^bytes ba-content)
-    (.sign     sig)))
+    (.initSign       sig signer-key-prv (srng))
+    (signature-update sig sig-algo ba-content)
+    (.sign           sig)))
 
 (defn signature-verify
   "Returns true iff the given signature was created by signing the given
@@ -1105,14 +1519,14 @@
 
     I.e. verifies if the keypair owner signed this content.
 
-    Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519}."
+    Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}."
   [sig-algo key-algo signer-key-pub ba-content ba-signature]
   (let [sig            (as-signature sig-algo)
         signer-key-pub (as-key-pub   key-algo [:asymmetric? :sig-algo] signer-key-pub)]
 
-    (.initVerify sig signer-key-pub)
-    (.update     sig ^bytes ba-content)
-    (.verify     sig ^bytes ba-signature)))
+    (.initVerify      sig signer-key-pub)
+    (signature-update sig sig-algo ba-content)
+    (.verify          sig ^bytes ba-signature)))
 
 ;;;; Derived keys, etc.
 
@@ -1171,7 +1585,9 @@
   (def ^:const error-msg-bad-ehmac      "Unexpected HMAC: bad decryption key, or corrupt data.")
   (def ^:const error-msg-missing-ehmac
     (str "Missing HMAC: required for encrypted keychains, CBC data, and with `:require-hmac? true`. "
-      "To recover trusted legacy data, decrypt with `:ignore-hmac? true`, then re-encrypt.")))
+      "To recover trusted legacy data, decrypt with `:ignore-hmac? true`, then re-encrypt."))
+  (def error-msgs-missing-ehmac-strict
+    {:ml-kem "Missing HMAC: always required for data with ML-KEM keys, so the data is corrupt or was modified."}))
 
 (defn ehmac-required?
   "Returns true iff data encrypted with `sym-cipher-algo` needs an embedded HMAC
@@ -1181,7 +1597,22 @@
 (defn ehmac-required!
   "Throws if an HMAC is required but absent. Checked before key derivation so
   that legacy data without an HMAC fails with a clear error rather than
-  looking like a bad password or key."
-  [ehmac* ignore-hmac? required?]
-  (when (and required? (not ignore-hmac?) (nil? (second ehmac*)))
-    (truss/ex-info! error-msg-missing-ehmac {:missing-hmac? true})))
+  looking like a bad password or key. `?strict` (the reason, a key of
+  `error-msgs-missing-ehmac-strict`) always requires one."
+  ([ehmac* ignore-hmac? required?] (ehmac-required! ehmac* ignore-hmac? required? nil))
+  ([ehmac* ignore-hmac? required? ?strict]
+   (when (nil? (second ehmac*))
+     (enc/cond
+       ?strict                            (truss/ex-info! (get error-msgs-missing-ehmac-strict ?strict) {:missing-hmac? true, :ml-kem? (= ?strict :ml-kem)})
+       (and required? (not ignore-hmac?)) (truss/ex-info! error-msg-missing-ehmac {:missing-hmac? true})))))
+
+(defn ehmac-checker
+  "Checks required MAC presence before key derivation. Returns a function
+  that authenticates the envelope with key1 once it becomes available."
+  [ehmac* ba-envelope hash-algo ba-iv ignore? required? ?strict]
+  (let [ignore? (and ignore? (not ?strict))]
+    (ehmac-required! ehmac* ignore? required? ?strict)
+    (fn [key1]
+      (if (or ignore? (ehmac-pass? ehmac* ba-envelope hash-algo key1 ba-iv))
+        key1
+        (truss/ex-info! error-msg-bad-ehmac {})))))

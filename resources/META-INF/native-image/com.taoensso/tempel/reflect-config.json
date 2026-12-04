@@ -1,0 +1,12 @@
+[
+  {
+    "condition": {"typeReachable": "javax.crypto.KEM"},
+    "name": "com.sun.crypto.provider.ML_KEM_Impls$K3",
+    "methods": [{"name": "<init>", "parameterTypes": []}]
+  },
+  {
+    "condition": {"typeReachable": "javax.crypto.KEM"},
+    "name": "com.sun.crypto.provider.ML_KEM_Impls$K5",
+    "methods": [{"name": "<init>", "parameterTypes": []}]
+  }
+]

@@ -83,18 +83,27 @@
           (+entries :asym-cipher-algo
             {; 0 nil
              1 :rsa-oaep-sha-256-mgf1
-             2 :ecies-x25519-v1})
+             2 :ecies-x25519-v1
+             3 :ml-kem-768-aes-kw-v1
+             4 :ml-kem-1024-aes-kw-v1
+             5 :ml-kem-768-x25519-aes-kw-v1})
 
           (+entries :sig-algo
             {; 0 nil
              1 :sha-256-rsa
              2 :sha-512-rsa
-             3 :sha-256-ecdsa ; Keep both SHA-256 ids for compatibility
-             4 :sha-256-ecdsa
+             3 :sha-256-ecdsa ; Read only
+             4 :sha-256-ecdsa ; Read + write
              5 :sha-512-ecdsa
              6 :sha-256-rsa-pss
              7 :sha-512-rsa-pss
-             8 :ed25519})
+             8 :ed25519
+             9 :ml-dsa-65
+             10 :ml-dsa-87})
+
+          ;; Read both SHA-256 ECDSA ids, but always write v1.2's id
+          ;; (inverted map would otherwise choose arbitrarily)
+          (assoc-in [:by-kid :sig-algo :sha-256-ecdsa] 4)
 
           (+entries :ka-algo
             {; 0 nil
@@ -117,7 +126,12 @@
              11 :ec-secp384r1
              12 :ec-secp521r1
              13 :x25519
-             14 :ed25519})
+             14 :ed25519
+             15 :ml-kem-768
+             16 :ml-dsa-65
+             17 :ml-kem-1024
+             18 :ml-dsa-87
+             19 :ml-kem-768-x25519})
 
           (+entries :key-type
             {0 nil ; For removed ckey entries
@@ -220,6 +234,21 @@
 
 (comment (vec (bytes/freeze-set {0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7} #{0 1 2 3 4 5 6 7})))
 
+(defn ml-kem-envelope?
+  "Returns the ML-KEM (incl. hybrid) key-algo of a nested envelope, or falsey.
+  Checks only the receiver header. An unused recovery copy may be absent,
+  corrupt, or from a newer version."
+  [ba]
+  (when ba
+    (try
+      (bytes/with-in [in] ba
+        (when (and (read-head? in) (= :encrypted-with-1-keypair-hybrid-v1 (read-kid in :envelope)))
+          (skip-flags in)
+          (skip-dynamic-ba in) ; AAD
+          (#{:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519} (read-kid in :key-algo))))
+      (catch java.io.IOException _ false)
+      (catch clojure.lang.ExceptionInfo _ false))))
+
 ;;;; Envelope data formats
 
 (def reference-data-formats
@@ -237,6 +266,17 @@
      :main [1 hash-algo] [1 sym-cipher-algo] [$ ba-iv] [$ ba-ecnt] [$ ?ba-ekey1b]
      :end  [1 resv] [$ ?ba-ehmac] [1 resv]]
 
+    ;; ML-KEM (incl. hybrid) ba-ekey0: [KEM ciphertext][40-byte AES-256-KW (RFC 3394) of
+    ;; 32-byte key0], fixed length. KEK: HKDF-SHA-256 (zero salt) of KEM shared secret, with
+    ;; DER CMSORIforKEMOtherInfo (RFC 9629 §5) `info` binding a UKM per algo and role
+    ;; (e.g. "Tempel ML-KEM-768-X25519 v1"), see `impl`. Hybrid `:ml-kem-768-x25519` KEM is
+    ;; composite ML-KEM `id-MLKEM768-X25519-SHA3-256` (draft-ietf-lamps-pq-composite-kem-24):
+    ;;   ciphertext: ML-KEM-768 ciphertext (1088 bytes) || ephemeral X25519 public key (32 bytes)
+    ;;   secret:     SHA3-256(ML-KEM secret || X25519 secret || ephemeral X25519 public key
+    ;;                        || receiver's X25519 public key || 0x5c2e2f2f5e5c)
+    ;; With an ML-KEM primary key, any backup copy needs ML-KEM at least as strong,
+    ;; and hybrid if the primary is. ML-KEM profile: HMAC, hash-algo sha-256 or
+    ;; sha-512, sym-cipher-algo aes-gcm-256 or chacha20-poly1305.
     :encrypted-with-1-keypair-<type>-v1 ; <type> ∈ #{hybrid simple}
     [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [1 key-algo] [$ ?key-id]
      :main [?1 hash-algo] ?[1 sym-cipher-algo] [1 asym-cipher-algo] ?[$ ba-iv] [$ ba-ecnt] ?[$ ba-ekey0] ?[$ ?ba-ekey1b]
@@ -259,6 +299,10 @@
      [$ ba-iv] [$ ba-ecnt] [1 resv] [$ ba-ekey] [$ ?ba-ekey1b]
      :end [1 resv] [$ ?ba-hmac] [1 resv]]
 
+    ;; key-cnt: symmetric key, X.509 SubjectPublicKeyInfo, or PKCS#8. Except hybrid
+    ;; `:ml-kem-768-x25519` (as composite ML-KEM public key, Tempel private key):
+    ;;   :pub raw ML-KEM-768 encapsulation key (1184 bytes) || raw X25519 public key (32 bytes)
+    ;;   :prv [$ ML-KEM-768 PKCS#8] [$ X25519 PKCS#8] (X25519 public key derived on decode)
     :keychain-<part>-v1 ; <part> ∈ #{prv pub}
     [:public-data [3 head] [1 env] [$ ?ba-flags] [1 resv] [2 n-entries] [1 resv]
      :rest

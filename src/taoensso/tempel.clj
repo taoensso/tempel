@@ -192,6 +192,7 @@
       Hash algorithm used for internal HMACs, etc.
       Default: `:sha-256`, there's usually no good reason to change this.
       Signing never uses `:md5` or `:sha-1`, these are upgraded to `:sha-256`.
+      Signing with ML-DSA keys always uses `:sha-512`.
 
     `:pbkdf-algo` ∈ #{*:scrypt-r8p1-v1 :pbkdf2-hmac-sha-256-v1}
       Algorithm to use for password-based key stretching.
@@ -242,13 +243,19 @@
 
       AES-256 is also available when a larger security margin is required.
 
+      Data encrypted for an ML-KEM receiver key needs a 256-bit AEAD cipher:
+      `:aes-gcm-256-v1` or `:chacha20-poly1305-v1`. Any other value is upgraded
+      to `:aes-gcm-256-v1`. An ML-KEM `:backup-key` on other data (e.g. password
+      or symmetric-key) applies this to its own key wrap only.
+
     `:sig-algo` (relevant only when signing)
       ∈ #{*nil :sha-256-rsa :sha-512-rsa :sha-256-rsa-pss :sha-512-rsa-pss
-          :sha-256-ecdsa :sha-512-ecdsa :ed25519}
+          :sha-256-ecdsa :sha-512-ecdsa :ed25519 :ml-dsa-65 :ml-dsa-87}
 
       The signature algorithm to use. Must suit the signing key's algorithm.
       Default: nil, meaning `:sha-256-rsa` for RSA keys, `:sha-256-ecdsa`
-      for EC keys, and `:ed25519` for Ed25519 keys.
+      for EC keys, `:ed25519` for Ed25519 keys, and the matching
+      `:ml-dsa-<n>` for ML-DSA keys.
 
       The `-rsa-pss` algorithms may be preferred for RSA keys when policy
       requires RSA-PSS. NB older Tempel versions cannot verify them.
@@ -313,6 +320,7 @@
 
       For trusted offline recovery only: this also permits reading legacy
       keychains/CBC data without an HMAC. Re-encrypt recovered data promptly.
+      Decryption with an ML-KEM primary or backup key always checks the HMAC.
 
     `:require-hmac?` (relevant only when decrypting)
       Should data without an embedded HMAC be rejected when decrypting?
@@ -351,7 +359,13 @@
         a signature from a trusted key). Always authenticate backup public keys.
 
       Key algorithm must support use as an asymmetric cipher.
-      Suitable algorithms: `:rsa-<nbits>`, `:x25519`.
+      Suitable algorithms: `:rsa-<nbits>`, `:x25519`, `:ml-kem-768`, `:ml-kem-1024`,
+      `:ml-kem-768-x25519`. With an ML-KEM primary key, must be ML-KEM at least
+      as strong, and hybrid if the primary is:
+      `:ml-kem-768`        primary needs any ML-KEM backup,
+      `:ml-kem-768-x25519` primary needs `:ml-kem-768-x25519` backup,
+      `:ml-kem-1024`       primary needs `:ml-kem-1024` backup.
+      A backup `KeyChain` then uses its highest-priority such key.
 
     `:backup-opts`
       When encrypting: encryption opts map used with `:backup-key`.
@@ -405,7 +419,7 @@
     `:sender-key-id`   - ''
     `:has-hmac?`       - Does data have embedded HMAC?
     `:has-backup-key?` - Can data be decrypted with a secondary (backup) key?
-    `:key-algo`        - ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519}
+    `:key-algo`        - ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
     `:version`         - Integer version of data format (1, 2, etc.).
     `:kind`            - ∈ #{:encrypted-with-symmetric-key
                              :encrypted-with-password
@@ -598,7 +612,6 @@
 
         _           (have? some? hash-algo sym-cipher-algo pbkdf-algo pbkdf-nwf)
         sck         (impl/as-symmetric-cipher-kit         sym-cipher-algo)
-        embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo))
         key-len     (impl/sck-key-len sck)
 
         ba-iv      (impl/rand-ba (max (impl/sck-iv-len sck) impl/min-iv-len))
@@ -612,6 +625,7 @@
                      (impl/sck-encrypt sck ba-iv ba-key2 ba-content ba-aad))
 
         ?ba-ekey1b (keys/get-backup-key-for-encryption ba-key1 opts+)
+        embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo) (df/ml-kem-envelope? ?ba-ekey1b))
         ehmac-size (if embed-hmac? (impl/hmac-len hash-algo) 0)]
 
     (bytes/with-out [out baos]
@@ -678,13 +692,10 @@
             ehmac*          (impl/read-ehmac*       in bais ba-encrypted)
             _               (df/read-resv!          in)
 
-            _ (impl/ehmac-required! ehmac* ignore-hmac? (or require-hmac? (impl/ehmac-required? sym-cipher-algo)))
-
             hmac-pass!
-            (fn [ba-key1]
-              (if (or ignore-hmac? (impl/ehmac-pass? ehmac* ba-encrypted hash-algo ba-key1 ba-iv))
-                ba-key1
-                (truss/ex-info! impl/error-msg-bad-ehmac {})))
+            (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
+              (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
+              (when (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
 
             sck      (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ba-key1b (keys/get-backup-key-for-decryption ?ba-ekey1b opts opts+ [password])
@@ -758,7 +769,6 @@
         ?ba-key-id (when embed-key-ids? (bytes/?str->?utf8-ba key-id))
 
         sck         (impl/as-symmetric-cipher-kit         sym-cipher-algo)
-        embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo))
         ba-iv       (impl/rand-ba (max (impl/sck-iv-len sck) impl/min-iv-len))
         ba-key1     (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
 
@@ -766,6 +776,7 @@
                      (impl/sck-encrypt sck ba-iv ba-key1 ba-content ba-aad))
 
         ?ba-ekey1b (keys/get-backup-key-for-encryption ba-key1 opts+)
+        embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo) (df/ml-kem-envelope? ?ba-ekey1b))
         ehmac-size (if embed-hmac? (impl/hmac-len hash-algo) 0)]
 
     (bytes/with-out [out baos]
@@ -826,13 +837,10 @@
             ehmac*          (impl/read-ehmac*        in bais ba-encrypted)
             _               (df/read-resv!           in)
 
-            _ (impl/ehmac-required! ehmac* ignore-hmac? (or require-hmac? (impl/ehmac-required? sym-cipher-algo)))
-
             hmac-pass!
-            (fn [ba-key1]
-              (if (or ignore-hmac? (impl/ehmac-pass? ehmac* ba-encrypted hash-algo ba-key1 ba-iv))
-                ba-key1
-                (truss/ex-info! impl/error-msg-bad-ehmac {})))
+            (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
+              (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
+              (when (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
 
             sck (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ba-cnt
@@ -864,6 +872,8 @@
         ba-enc (encrypt-with-symmetric-key (as-ba "cnt") kc)]
     (decrypt-with-symmetric-key ba-enc kc {:return :_test})))
 
+(declare ^:private encrypt-1kp ^:private decrypt-1kp)
+
 (defn encrypt-with-1-keypair
   "Uses a symmetric or hybrid (symmetric + asymmetric) scheme to encrypt the
   given content byte[] and return a byte[] that includes:
@@ -873,7 +883,14 @@
 
   Takes a `KeyChain` (see `keychain`) or `KeyPair` (see `keypair-create`).
   Key algorithm must support use as an asymmetric cipher.
-  Suitable algorithms: `:rsa-<nbits>`, `:x25519`.
+  Suitable algorithms: `:rsa-<nbits>`, `:x25519`, `:ml-kem-768`, `:ml-kem-1024`,
+  `:ml-kem-768-x25519` (hybrid, confidential while either ML-KEM or X25519 holds).
+
+  ML-KEM keys (`:ml-kem-<n>`, `:ml-kem-768-x25519`; need JVM support, see
+  `keychain`) always use a 256-bit AEAD cipher (`:aes-gcm-256-v1` or
+  `:chacha20-poly1305-v1`, any other requested cipher is upgraded to
+  `:aes-gcm-256-v1`), `:sha-256` (or `:sha-512` when configured), and an
+  embedded HMAC. Any `:backup-key` must then be ML-KEM (see `*config*`).
 
   Encryption uses receiver's asymmetric public  key.
   Decryption uses receiver's asymmetric private key.
@@ -899,6 +916,12 @@
 
   ^bytes
   [ba-content receiver-key-pub & [opts]]
+  (encrypt-1kp :message ba-content receiver-key-pub opts))
+
+(defn- encrypt-1kp
+  "Implements `encrypt-with-1-keypair`. `role` is chosen by the use site
+  (never from opts), see `impl/encrypt-asymmetric`."
+  ^bytes [role ba-content receiver-key-pub opts]
   (let [{:keys [scheme] :or {scheme :hybrid}} opts ; Undocumented
         {:as opts+
          :keys
@@ -913,10 +936,11 @@
 
         ?ba-key-id       (when embed-key-ids? (bytes/?str->?utf8-ba key-id))
         asym-cipher-algo (have (get (impl/key-algo-info key-algo) :asym-cipher-algo)) ; 1 per key algo
+        ml-kem?          (impl/ml-kem? asym-cipher-algo)
 
         simple-scheme? ; Optimization when encrypting symmetric keys, etc.
         (let [large-cnt?   (> (alength ^bytes ba-content) 62) ; RSA limitation
-              need-hybrid? (or embed-hmac? ba-aad ba-akm backup-key large-cnt?)]
+              need-hybrid? (or embed-hmac? ba-aad ba-akm backup-key large-cnt? ml-kem?)]
 
           (case scheme
             :auto   (if need-hybrid? false true) ; Used internally for ekey1bs
@@ -929,12 +953,13 @@
                   :embed-hmac?    (boolean embed-hmac?)
                   :ba-aad?        (boolean ba-aad)
                   :ba-akm?        (boolean ba-akm)
-                  :backup-key?    (boolean backup-key)))
+                  :backup-key?    (boolean backup-key)
+                  :ml-kem-key?             ml-kem?))
               true)))]
 
     (if simple-scheme?
       #_(df/reference-data-formats :encrypted-with-1-keypair-simple-v1)
-      (let [ba-ecnt (impl/encrypt-asymmetric asym-cipher-algo key-algo key-pub ba-content)]
+      (let [ba-ecnt (impl/encrypt-asymmetric asym-cipher-algo key-algo key-pub ba-content role)]
         (bytes/with-out [out] [32 ba-ecnt]
           (df/write-head             out)
           (df/write-kid              out :envelope :encrypted-with-1-keypair-simple-v1)
@@ -959,9 +984,9 @@
       #_(df/reference-data-formats :encrypted-with-1-keypair-hybrid-v1)
       (let [{:keys [hash-algo sym-cipher-algo]} opts+
             _ (have? some? hash-algo sym-cipher-algo)
+            [hash-algo sym-cipher-algo] (if ml-kem? (impl/ml-kem-profile hash-algo sym-cipher-algo) [hash-algo sym-cipher-algo])
 
             sck        (impl/as-symmetric-cipher-kit sym-cipher-algo)
-            embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo))
             ba-iv      (impl/rand-ba (max (impl/sck-iv-len  sck) impl/min-iv-len))
             ba-key0    (impl/rand-ba      (impl/sck-key-len sck)) ; Random 1-time symmetric key
             ba-key1    (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
@@ -969,8 +994,9 @@
             ba-ecnt    (let [ba-key2 (impl/derive-ba-key2 hash-algo ba-key1 ba-iv)]
                          (impl/sck-encrypt sck ba-iv ba-key2 ba-content ba-aad))
 
-            ba-ekey0   (impl/encrypt-asymmetric asym-cipher-algo key-algo key-pub ba-key0)
-            ?ba-ekey1b (keys/get-backup-key-for-encryption ba-key1 opts+)
+            ba-ekey0   (impl/encrypt-asymmetric asym-cipher-algo key-algo key-pub ba-key0 role)
+            ?ba-ekey1b (keys/get-backup-key-for-encryption ba-key1 opts+ key-algo)
+            embed-hmac? (or embed-hmac? ml-kem? (impl/ehmac-required? sym-cipher-algo) (df/ml-kem-envelope? ?ba-ekey1b))
             ehmac-size (if embed-hmac? (impl/hmac-len hash-algo) 0)]
 
         (bytes/with-out [out baos]
@@ -1008,20 +1034,30 @@
 
   Takes a `KeyChain` (see `keychain`) or `KeyPair` (see `keypair-create`).
   Key algorithm must support use as an asymmetric cipher.
-  Suitable algorithms: `:rsa-<nbits>`, `:x25519`.
+  Suitable algorithms: `:rsa-<nbits>`, `:x25519`, `:ml-kem-768`, `:ml-kem-1024`,
+  `:ml-kem-768-x25519` (hybrid, confidential while either ML-KEM or X25519 holds).
 
   Encryption uses receiver's asymmetric public  key.
   Decryption uses receiver's asymmetric private key.
+
+  ML-KEM data always needs a valid embedded HMAC (`:ignore-hmac?`
+  doesn't apply).
 
   Will throw on decryption failure (bad key, etc.)."
 
   #_(df/reference-data-formats :encrypted-with-1-keypair-<type>-v1)
   {:arglists
    '([ba-encrypted receiver-key-prv &
-      [:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac?]
-       :or   {return :ba-content}]])}
+      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac?]
+        :or   {return :ba-content}}]])}
 
   [ba-encrypted receiver-key-prv & [opts]]
+  (decrypt-1kp :message ba-encrypted receiver-key-prv opts))
+
+(defn- decrypt-1kp
+  "Implements `decrypt-with-1-keypair`. `role` is chosen by the use site
+  (never from opts), and must match the role used to encrypt."
+  [role ba-encrypted receiver-key-prv opts]
   (let [{:keys [return] :or {return :ba-content}} opts
         {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac?] :as opts+}
         (get-opts+ opts)]
@@ -1049,6 +1085,8 @@
                 ;; hash-algo       (df/read-kid             in :hash-algo)
                 ;; sym-cipher-algo (df/read-kid             in :sym-cipher-algo)
                 asym-cipher-algo   (df/read-kid             in :asym-cipher-algo)
+                _ (when (or (impl/ml-kem? key-algo) (impl/ml-kem? asym-cipher-algo)) ; Never unwrap ekey0s as content
+                    (truss/ex-info! "Unexpected `:simple` scheme for ML-KEM data" {:key-algo key-algo}))
                 ;; ba-iv           (df/read-dynamic-ba      in)
                 ba-ecnt            (df/read-dynamic-ba      in)
                 ;; ba-ekey0        (df/read-dynamic-ba      in)
@@ -1063,7 +1101,7 @@
                   (some? ?key-id) ckeys-prv
                   (fn [ckey-prv]
                     (let [{:keys [key-prv]} @ckey-prv
-                          ba-cnt (impl/decrypt-asymmetric asym-cipher-algo key-algo key-prv ba-ecnt)]
+                          ba-cnt (impl/decrypt-asymmetric asym-cipher-algo key-algo key-prv ba-ecnt role)]
                       ba-cnt)))]
 
             (return-val env-kid return ba-cnt nil))
@@ -1084,13 +1122,12 @@
                 ehmac*           (impl/read-ehmac*        in bais ba-encrypted)
                 _                (df/read-resv!           in)
 
-                _ (impl/ehmac-required! ehmac* ignore-hmac? (or require-hmac? (impl/ehmac-required? sym-cipher-algo)))
-
+                ml-kem?      (or (impl/ml-kem? key-algo) (impl/ml-kem? asym-cipher-algo))
+                _            (when ml-kem? (impl/ml-kem-profile! key-algo asym-cipher-algo hash-algo sym-cipher-algo))
                 hmac-pass!
-                (fn [ba-key1]
-                  (if (or ignore-hmac? (impl/ehmac-pass? ehmac* ba-encrypted hash-algo ba-key1 ba-iv))
-                    ba-key1
-                    (truss/ex-info! impl/error-msg-bad-ehmac {})))
+                (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
+                  (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
+                  (when (or ml-kem? (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b))) :ml-kem))
 
                 sck (impl/as-symmetric-cipher-kit sym-cipher-algo)
                 ba-cnt
@@ -1108,7 +1145,7 @@
                       (some? ?key-id) ckeys-prv
                       (fn [ckey-prv]
                         (let [{:keys [key-prv]} @ckey-prv
-                              ba-key0 (impl/decrypt-asymmetric asym-cipher-algo key-algo key-prv ba-ekey0)
+                              ba-key0 (impl/decrypt-asymmetric asym-cipher-algo key-algo key-prv ba-ekey0 role)
                               ba-key1 (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
                               ba-key1 (hmac-pass!  ba-key1)
                               ba-key2 (impl/derive-ba-key2 hash-algo ba-key1 ba-iv)
@@ -1193,7 +1230,6 @@
 
         ka-algo     (have (or ka-algo (get (impl/key-algo-info key-algo) :ka-algo)))
         sck         (impl/as-symmetric-cipher-kit         sym-cipher-algo)
-        embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo))
         ba-iv       (impl/rand-ba (max (impl/sck-iv-len sck) impl/min-iv-len))
         ba-key1
         (let [ba-key0 (impl/key-shared-create ka-algo key-algo key-prv key-pub)]
@@ -1203,6 +1239,7 @@
                      (impl/sck-encrypt sck ba-iv ba-key2 ba-content ba-aad))
 
         ?ba-ekey1b (keys/get-backup-key-for-encryption ba-key1 opts+)
+        embed-hmac? (or embed-hmac? (impl/ehmac-required? sym-cipher-algo) (df/ml-kem-envelope? ?ba-ekey1b))
         ehmac-size (if embed-hmac? (impl/hmac-len hash-algo) 0)]
 
     (bytes/with-out [out baos]
@@ -1284,13 +1321,10 @@
             ehmac*          (impl/read-ehmac*        in bais ba-encrypted)
             _               (df/read-resv!           in)
 
-            _ (impl/ehmac-required! ehmac* ignore-hmac? (or require-hmac? (impl/ehmac-required? sym-cipher-algo)))
-
             hmac-pass!
-            (fn [ba-key1]
-              (if (or ignore-hmac? (impl/ehmac-pass? ehmac* ba-encrypted hash-algo ba-key1 ba-iv))
-                ba-key1
-                (truss/ex-info! impl/error-msg-bad-ehmac {})))
+            (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
+              (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
+              (when (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
 
             sck (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ba-cnt
@@ -1345,6 +1379,19 @@
         "unverified, via `public-data`.")
       {:hash-algo hash-algo})))
 
+(defn- signature-algos!
+  "Throws unless `sig-algo` and `hash-algo` suit `key-algo`.
+  ML-DSA permits only the exact triple, so it can't mix with other algos."
+  [key-algo sig-algo hash-algo]
+  (let [pq-key? (impl/ml-dsa? key-algo)
+        pq-sig? (impl/ml-dsa? sig-algo)]
+    (when (or (not= pq-key? pq-sig?)
+            (and pq-sig?
+              (or (not= sig-algo (get (impl/key-algo-info key-algo) :sig-algo))
+                (and hash-algo (not (identical? hash-algo :sha-512))))))
+      (truss/ex-info! "Unexpected signature algorithm for key algorithm"
+        {:key-algo key-algo, :sig-algo sig-algo, :hash-algo hash-algo}))))
+
 (defn sign
   "Cryptographically signs the given content byte[] and returns a byte[]
   that includes:
@@ -1358,7 +1405,10 @@
 
   Takes a `KeyChain` (see `keychain`) or `KeyPair` (see `keypair-create`).
   Key algorithm must support signatures.
-  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`.
+  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
+
+  `:ml-dsa-<n>` (post-quantum) needs JVM support, see `keychain`.
+  NB older Tempel versions cannot verify it.
 
   Signing      uses signer's asymmetric private key.
   Verification uses signer's asymmetric public  key.
@@ -1372,7 +1422,8 @@
 
     And see `*config*` for details:
       `hash-algo`, `sig-algo`, `embed-key-ids?`.
-      Signing never uses `:md5` or `:sha-1`, these are upgraded to `:sha-256`."
+      Signing never uses `:md5` or `:sha-1`, these are upgraded to `:sha-256`.
+      `:ml-dsa-<n>` keys always use `:sha-512`."
 
   #_(df/reference-data-formats :signed-v1)
   {:arglists
@@ -1394,15 +1445,19 @@
           embed-key-ids?]}
         (get-opts+ opts)
 
-        hash-algo (signature-hash-algo hash-algo) ; Never sign with MD5/SHA-1
-        _         (signature-hash-algo! hash-algo)
-
         ckey-prv (keys/get-ckeys-sig signer-key-prv)
         {:keys [key-prv key-id key-algo]} @ckey-prv
         ?ba-key-id (when embed-key-ids? (bytes/?str->?utf8-ba key-id))
         ?ba-em-cnt (when embed-content? ba-content)
 
+        hash-algo
+        (if (impl/ml-dsa? key-algo)
+          :sha-512
+          (signature-hash-algo hash-algo)) ; Never sign with MD5/SHA-1
+
+        _          (signature-hash-algo! hash-algo)
         sig-algo   (have (or sig-algo (get (impl/key-algo-info key-algo) :sig-algo)))
+        _          (signature-algos! key-algo sig-algo hash-algo)
         ba-to-sign (impl/hash-ba-cascade hash-algo ba-content ba-akm ba-aad)
         ba-sig     (impl/signature-create sig-algo key-algo key-prv ba-to-sign)]
 
@@ -1442,7 +1497,7 @@
 
   Takes a `KeyChain` (see `keychain`) or `KeyPair` (see `keypair-create`).
   Key algorithm must support signatures.
-  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`.
+  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
 
   Signing      uses signer's asymmetric private key.
   Verification uses signer's asymmetric public  key."
@@ -1470,6 +1525,7 @@
             hash-algo  (df/read-kid             in :hash-algo)
             _          (signature-hash-algo!        hash-algo)
             sig-algo   (df/read-kid             in :sig-algo)
+            _          (signature-algos! key-algo sig-algo hash-algo)
             ba-sig     (df/read-dynamic-ba      in)
             _          (df/read-resv!           in)
 
