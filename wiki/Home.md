@@ -2,6 +2,8 @@
 
 See the **Pages menu to the right** for content 👉
 
+New in v1.3: [post-quantum](./4-Post-quantum) keys by default.
+
 # Attention!
 
 This wiki is designed for viewing from GitHub's **Wiki** UI.

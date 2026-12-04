@@ -31,6 +31,23 @@ Ultimately you will need to assess for yourself:
 
 Please be **very careful** evaluating Tempel and/or other cryptographic libraries/frameworks before use, especially **new** libraries/frameworks like Tempel!
 
+# Is my data quantum-safe?
+
+It depends on **how the data was written**.
+
+Designed to resist future quantum computers:
+
+- Data encrypted with a **password** or **symmetric key**.
+- Data written with **post-quantum public keys**, as used by default `KeyChain`s since v1.3.
+
+Not quantum-safe:
+
+- Data **already written with classical public keys** (e.g. by Tempel v1.2 or earlier), even after you upgrade your `KeyChain`s.
+- Anything written with `encrypt-with-2-keypairs` (classical only).
+- Anything recoverable through a **classical backup key**.
+
+See [post-quantum](./4-Post-quantum) for details, including how to migrate and how to require post-quantum keys.
+
 # Is there a risk of data loss?
 
 **Yes**, unfortunately any time you encrypt data you **inevitably** introduce the risk of losing that data:
@@ -47,9 +64,11 @@ Please err on the side of being **overly cautious**.
 
 # Can I use the same key for different purposes?
 
-**Best avoided**. Tempel's current data formats don't bind keys to a purpose, so prefer a separate key/pair for each of: encrypting keychains, encrypting other data, and backup keys.
+**Prefer separate keys** for encrypting keychains, encrypting other data, and backup recovery.
 
 This matters most if your application can be made to decrypt data supplied by an attacker and reveal the result. An encrypted keychain could then be presented as ordinary encrypted data, revealing its private keys.
+
+Tempel binds key wraps to their role (keychain, backup, or message) for ML-KEM keys and for signed encryption. But with classical keys (e.g. RSA, X25519), keychain and backup key wraps **aren't separated** from those of ordinary messages. So never expose a decryption service for a key that also protects keychains or backups.
 
 If you must share a key or password, use a different [AKM](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#help:akm) for each purpose. AKM doesn't protect backup recovery though, so backup keys should always be kept for backup use only.
 

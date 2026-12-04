@@ -30,7 +30,7 @@ Let's start by manually creating a **privileged admin account**. We'll use this 
     (tempel/keychain-thaw-public (tempel/keychain-freeze-public kc))))
 
 admin-public-keychain
-;; => #taoensso.tempel.keys.KeyChain[{:n-pub 2, :secret? false} 0x47230e9]
+;; => #taoensso.tempel.KeyChain[{:n-pub 3, :secret? false} 0x47230e9]
 ```
 
 Note that because of the high value of this admin account (it'll have access to all other user data), we've chosen to override (increase) the default password-stretching work factor (`:pbkdf-nwf`) from the `*config*` default of ~100 msecs to ~2000 msecs (reference timings).
@@ -276,11 +276,15 @@ Using [`encrypt-with-symmetric-key`](https://cljdoc.org/d/com.taoensso/tempel/CU
 
 ## Asymmetric
 
+Note that these examples don't provide [⧉ forward secrecy](https://en.wikipedia.org/wiki/Forward_secrecy): messages are encrypted for long-lived keys, so anyone who later obtains a private decryption key can read recorded messages for it. Chat-style messaging that needs more should use a ratcheting protocol (e.g. Signal's).
+
 ### Send secret message to user
 
 Example use case: allow users to submit a bug report, ensuring that it's viewable only by the intended recipient (e.g. engineering department).
 
-Using [`encrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-1-keypair) and [`decrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-1-keypair):
+Anyone with the department's public key can submit a report. To verify who submitted one, use the [signed message example](#send-signed-secret-message-to-user).
+
+Using [`encrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-1-keypair) and [`decrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-with-1-keypair):
 
 ```clojure
 (let [alice-secret-keychain (tempel/keychain {}) ; Only Alice will have this
@@ -298,13 +302,49 @@ Using [`encrypt-with-1-keypair`](https://cljdoc.org/d/com.taoensso/tempel/CURREN
   (= (nippy/thaw ba-decrypted) {:my-secret-data? true}))
 ```
 
+### Send signed secret message to user
+
+Alice sends Bob a private message. Bob verifies that Alice wrote it for him, and Alice can reopen the same envelope from her Sent folder.
+
+Using [`encrypt-signed-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-signed-with-2-keypairs) and [`decrypt-signed-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-signed-with-2-keypairs):
+
+```clojure
+(let [alice-secret-keychain (tempel/keychain {}) ; Only Alice will have this
+      bob-secret-keychain   (tempel/keychain {}) ; Only Bob will have this
+
+      ;; Anyone may have these, but each user must get the other's from a trusted source
+      alice-public-keychain (tempel/keychain-thaw-public (tempel/keychain-freeze-public alice-secret-keychain))
+      bob-public-keychain   (tempel/keychain-thaw-public (tempel/keychain-freeze-public bob-secret-keychain))
+
+      ba-secret-data (nippy/freeze {:my-secret-data? true})
+      ba-encrypted   (tempel/encrypt-signed-with-2-keypairs ba-secret-data
+                       {:from alice-secret-keychain, :to bob-public-keychain})]
+
+  [;; Bob can decrypt the data, and knows that Alice sent it to him:
+   (= (nippy/thaw (tempel/decrypt-signed-with-2-keypairs ba-encrypted
+                    {:as-receiver bob-secret-keychain, :from alice-public-keychain}))
+     {:my-secret-data? true})
+
+   ;; Alice opens the same envelope. Giving :to also checks that it belongs in Bob's thread.
+   (= (nippy/thaw (tempel/decrypt-signed-with-2-keypairs ba-encrypted
+                    {:as-sender alice-secret-keychain, :to bob-public-keychain}))
+     {:my-secret-data? true})])
+```
+
+- Only Bob, Alice, and a backup key (if configured) can decrypt. Alice's copy costs one extra key wrap (~1.2 KB with default `KeyChain`s): give `{:sender-readable? false}` when encrypting to leave it out.
+- Alice's signature binds the message to Bob. If Bob discloses the signature, it can also serve as evidence of authorship to others. Tempel returns the verified content and AAD and keeps the signature inside the envelope.
+- When rotating keys, keep old private AND public keys (at lower priority) to read older messages.
+- With default `KeyChain`s (v1.3+), uses [post-quantum keys](./4-Post-quantum). Give `{:require-pq? true}` when encrypting and decrypting to require them.
+
 ### Send secret message between 2 users
 
 Example use case: allow 2 users to participate in a private conversation viewable only by them. No need for both users to be online simultaneously.
 
-This is an example of [⧉ end-to-end](https://en.wikipedia.org/wiki/End-to-end_encryption) (E2EE) encryption.
+This is an example of [⧉ end-to-end](https://en.wikipedia.org/wiki/End-to-end_encryption) (E2EE) encryption. Either user can create or decrypt these messages. To establish which user wrote a message, see the [signed message example](#send-signed-secret-message-to-user).
 
-Using [`encrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-2-keypairs) and [`decrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-2-keypairs):
+This uses classical key agreement only (the default `KeyChain`'s `:dh-3072` keys), even with [post-quantum keys](./4-Post-quantum) available. For post-quantum protection, use the signed message example.
+
+Using [`encrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#encrypt-with-2-keypairs) and [`decrypt-with-2-keypairs`](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#decrypt-with-2-keypairs):
 
 ```clojure
 (let [alice-secret-keychain (tempel/keychain {}) ; Only Alice will have this
