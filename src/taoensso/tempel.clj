@@ -167,6 +167,7 @@
    :embed-hmac?         true
    :ignore-hmac?        false
    :require-hmac?       false
+   :require-pq?         false
 
    :backup-key          nil
    :backup-opts         nil})
@@ -335,6 +336,27 @@
       remove the HMAC and (for example) have an encrypted keychain decrypted
       as ordinary data by code that uses the same key for both.
 
+    `:require-pq?`
+      When true, every public-key encryption or signature involved in an
+      operation must use a post-quantum key (`:ml-kem-<n>`, `:ml-kem-768-x25519`,
+      `:ml-dsa-<n>`), else throws. This covers:
+        - The receiver's key, any sender's copy, and the signature
+          (incl. signed encryption, in every read role).
+        - Any backup copy (see `:backup-key`), when writing, and when
+          reading even if the copy isn't used. Password and symmetric-key
+          encryption are otherwise unaffected.
+        - `keychain-encrypt` with `:key-pub` (and `keychain-decrypt`).
+      `encrypt-with-2-keypairs` and `decrypt-with-2-keypairs` (classical only)
+      always throw.
+
+      Writers use the highest-priority eligible post-quantum keys.
+      Nested `:backup-opts` can't disable this option. Readers check the
+      copies present in the data: detecting a removed copy needs an HMAC
+      (`:require-hmac? true`).
+
+      Default: false. When set in `*config*`, use call option
+      `{:require-pq? false}` e.g. to read older classical data.
+
     `:backup-key`
       When encrypting:
         Encrypt data so that decryption will be possible with either the primary
@@ -368,6 +390,7 @@
       `:ml-kem-768`        primary needs any ML-KEM backup,
       `:ml-kem-768-x25519` primary needs `:ml-kem-768-x25519` backup,
       `:ml-kem-1024`       primary needs `:ml-kem-1024` backup.
+      With `:require-pq?`, must be ML-KEM for any primary.
       A backup `KeyChain` then uses its highest-priority such key.
 
     `:backup-opts`
@@ -606,7 +629,8 @@
 
     And see `*config*` for details:
       `hash-algo`, `sym-cipher-algo`, `pbkdf-algo`, `pbkdf-nwf`,
-      `embed-key-ids?`, `embed-hmac?`, `backup-key`, `backup-opts`."
+      `embed-key-ids?`, `embed-hmac?`, `backup-key`, `backup-opts`,
+      `require-pq?`."
 
   #_(df/reference-data-formats :encrypted-with-password-v1)
   {:arglists
@@ -684,12 +708,12 @@
   #_(df/reference-data-formats :encrypted-with-password-v1)
   {:arglists
    '([ba-encrypted password &
-      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac? pbkdf-nwf-max]
+      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac? require-pq? pbkdf-nwf-max]
         :or   {return :ba-content}}]])}
 
   [ba-encrypted password & [opts]]
   (let [{:keys [return] :or {return :ba-content}} opts
-        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac?] :as opts+}
+        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac? require-pq?] :as opts+}
         (get-opts+ opts)]
 
     (bytes/with-in [in bais] ba-encrypted
@@ -709,11 +733,12 @@
             _               (df/read-resv!          in)
             ehmac*          (impl/read-ehmac*       in bais ba-encrypted)
             _               (df/read-resv!          in)
+            _               (when (and require-pq? ?ba-ekey1b) (keys/ml-kem-copy! nil ?ba-ekey1b)) ; Even if unused
 
             hmac-pass!
             (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
               (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
-              (when (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
+              (when (and (or require-pq? (:backup-key opts)) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
 
             sck      (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ba-key1b (keys/get-backup-key-for-decryption ?ba-ekey1b opts opts+ [password])
@@ -759,7 +784,7 @@
 
     And see `*config*` for details:
       `hash-algo`, `sym-cipher-algo`, `embed-key-ids?`,
-      `backup-key`, `backup-opts`."
+      `backup-key`, `backup-opts`, `require-pq?`."
 
   #_(df/reference-data-formats :encrypted-with-symmetric-key-v1)
   {:arglists
@@ -831,12 +856,12 @@
   #_(df/reference-data-formats :encrypted-with-symmetric-key-v1)
   {:arglists
    '([ba-encrypted key-sym &
-      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac?]
+      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac? require-pq?]
         :or   {return :ba-content}}]])}
 
   [ba-encrypted key-sym & [opts]]
   (let [{:keys [return] :or {return :ba-content}} opts
-        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac?] :as opts+}
+        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac? require-pq?] :as opts+}
         (get-opts+ opts)]
 
     (bytes/with-in [in bais] ba-encrypted
@@ -854,11 +879,12 @@
             _               (df/read-resv!           in)
             ehmac*          (impl/read-ehmac*        in bais ba-encrypted)
             _               (df/read-resv!           in)
+            _               (when (and require-pq? ?ba-ekey1b) (keys/ml-kem-copy! nil ?ba-ekey1b)) ; Even if unused
 
             hmac-pass!
             (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
               (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
-              (when (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
+              (when (and (or require-pq? (:backup-key opts)) (df/ml-kem-envelope? ?ba-ekey1b)) :ml-kem))
 
             sck (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ba-cnt
@@ -892,6 +918,8 @@
 
 (declare ^:private encrypt-1kp ^:private decrypt-1kp)
 
+(defn- require-pq! [what data] (truss/ex-info! (str what " isn't post-quantum (`:require-pq?`)") data))
+
 (defn encrypt-with-1-keypair
   "Uses a symmetric or hybrid (symmetric + asymmetric) scheme to encrypt the
   given content byte[] and return a byte[] that includes:
@@ -922,7 +950,7 @@
 
     And see `*config*` for details:
       `hash-algo`, `sym-cipher-algo`,
-      `embed-key-ids`, `backup-key`, `backup-opts`."
+      `embed-key-ids`, `backup-key`, `backup-opts`, `require-pq?`."
 
   #_(df/reference-data-formats :encrypted-with-1-keypair-<type>-v1)
   {:arglists
@@ -931,7 +959,7 @@
         [ba-aad ba-akm
          hash-algo sym-cipher-algo
          embed-key-ids? embed-hmac?
-         backup-key backup-opts]}]])}
+         backup-key backup-opts require-pq?]}]])}
 
   ^bytes
   [ba-content receiver-key-pub & [opts]]
@@ -947,10 +975,10 @@
          [ba-aad ba-akm
           #_hash-algo #_sym-cipher-algo
           embed-key-ids? embed-hmac?
-          backup-key #_backup-opts]}
+          backup-key #_backup-opts require-pq?]}
         (get-opts+ opts)
 
-        ckey-pub (keys/get-ckeys-asym-cipher receiver-key-pub)
+        ckey-pub (keys/get-ckey-for-write receiver-key-pub :pub :asym-cipher require-pq?)
         {:keys [key-pub key-id key-algo]} @ckey-pub
 
         ?ba-key-id       (when embed-key-ids? (bytes/?str->?utf8-ba key-id))
@@ -1060,14 +1088,15 @@
   Decryption uses receiver's asymmetric private key.
 
   ML-KEM data always needs a valid embedded HMAC (`:ignore-hmac?`
-  doesn't apply).
+  doesn't apply). Throws on data that doesn't meet `:require-pq?`
+  (see `*config*`), incl. when decrypting with `:backup-key`.
 
   Will throw on decryption failure (bad key, etc.)."
 
   #_(df/reference-data-formats :encrypted-with-1-keypair-<type>-v1)
   {:arglists
    '([ba-encrypted receiver-key-prv &
-      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac?]
+      [{:keys [return ba-akm backup-key backup-opts ignore-hmac? require-hmac? require-pq?]
         :or   {return :ba-content}}]])}
 
   [ba-encrypted receiver-key-prv & [opts]]
@@ -1078,7 +1107,7 @@
   (never from opts), and must match the role used to encrypt."
   [role ba-encrypted receiver-key-prv opts]
   (let [{:keys [return] :or {return :ba-content}} opts
-        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac?] :as opts+}
+        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac? require-pq?] :as opts+}
         (get-opts+ opts)]
 
     (bytes/with-in [in bais] ba-encrypted
@@ -1092,7 +1121,8 @@
 
           :encrypted-with-1-keypair-simple-v1
           #_(df/reference-data-formats :encrypted-with-1-keypair-simple-v1)
-          (let [_ (impl/ehmac-required! nil ignore-hmac? require-hmac?) ; No HMAC support
+          (let [_ (when require-pq? (require-pq! "Encryption" {:envelope env-kid})) ; Never ML-KEM
+                _ (impl/ehmac-required! nil ignore-hmac? require-hmac?) ; No HMAC support
                 _ (keys/get-backup-key-for-decryption nil opts opts+ [receiver-key-prv]) ; No backup support
                 _
                 (when ba-akm
@@ -1129,6 +1159,7 @@
           #_(df/reference-data-formats :encrypted-with-1-keypair-hybrid-v1)
           (let [?ba-aad          (df/read-dynamic-?ba     in)
                 key-algo         (df/read-kid             in :key-algo)
+                _                (when (and require-pq? (not (impl/ml-kem? key-algo))) (require-pq! "Encryption" {:key-algo key-algo}))
                 ?key-id          (df/read-dynamic-?str    in)
                 hash-algo        (df/read-kid             in :hash-algo)
                 sym-cipher-algo  (df/read-kid             in :sym-cipher-algo)
@@ -1143,6 +1174,8 @@
 
                 ml-kem?      (or (impl/ml-kem? key-algo) (impl/ml-kem? asym-cipher-algo))
                 _            (when ml-kem? (impl/ml-kem-profile! key-algo asym-cipher-algo hash-algo sym-cipher-algo))
+                _            (when require-pq? (impl/ml-kem-wrap-len! key-algo ba-ekey0)) ; Primary wrap even during backup recovery
+                _            (when (and require-pq? ?ba-ekey1b) (keys/ml-kem-copy! key-algo ?ba-ekey1b)) ; Even if unused
                 hmac-pass!
                 (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv ignore-hmac?
                   (or require-hmac? (impl/ehmac-required? sym-cipher-algo))
@@ -1184,6 +1217,13 @@
         ba-enc (encrypt-with-1-keypair (as-ba "cnt") kc)]
     (decrypt-with-1-keypair ba-enc kc {:return :_test})))
 
+(defn- require-pq-unsupported! [context alternative opts+]
+  (when (get opts+ :require-pq?)
+    (truss/ex-info! (str "`" (name context) "` uses classical key agreement only, "
+                      "so doesn't support `:require-pq?`. For post-quantum, see `"
+                      (name alternative) "`.")
+      {:context context})))
+
 (defn encrypt-with-2-keypairs
   "Uses a hybrid (symmetric + asymmetric) scheme to encrypt the given content
   byte[] and return a byte[] that includes:
@@ -1216,7 +1256,8 @@
 
     And see `*config*` for details:
       `hash-algo`, `ka-algo`, `sym-cipher-algo`,
-      `embed-key-ids?`, `backup-key`, `backup-opts`."
+      `embed-key-ids?`, `backup-key`, `backup-opts`.
+      Throws with `:require-pq?` (classical only)."
 
   #_(df/reference-data-formats :encrypted-with-2-keypairs-v1)
   {:arglists
@@ -1240,6 +1281,7 @@
           #_backup-key #_backup-opts]}
         (get-opts+ opts)
 
+        _ (require-pq-unsupported! `encrypt-with-2-keypairs `encrypt-signed-with-2-keypairs opts+)
         _ (have? some? hash-algo sym-cipher-algo)
 
         [recvr-ckey-pub sendr-ckey-prv] (keys/get-ckeys-ka receiver-key-pub sender-key-prv)
@@ -1309,6 +1351,8 @@
   The sender can also decrypt, by instead giving their own private key and
   the receiver's public key.
 
+  Throws with `:require-pq?` (classical only, see `*config*`).
+
   Will throw on decryption failure (bad key, etc.)."
 
   #_(df/reference-data-formats :encrypted-with-2-keypairs-v1)
@@ -1321,6 +1365,8 @@
   (let [{:keys [return] :or {return :ba-content}} opts
         {:keys [ba-akm backup-key backup-opts ignore-hmac? require-hmac?] :as opts+}
         (get-opts+ opts)]
+
+    (require-pq-unsupported! `decrypt-with-2-keypairs `decrypt-signed-with-2-keypairs opts+)
 
     (bytes/with-in [in bais] ba-encrypted
       (let [env-kid         :encrypted-with-2-keypairs-v1
@@ -1443,7 +1489,7 @@
     `:embed-content?` - See usage info above
 
     And see `*config*` for details:
-      `hash-algo`, `sig-algo`, `embed-key-ids?`.
+      `hash-algo`, `sig-algo`, `embed-key-ids?`, `require-pq?`.
       Signing never uses `:md5` or `:sha-1`, these are upgraded to `:sha-256`.
       `:ml-dsa-<n>` keys always use `:sha-512`."
 
@@ -1453,7 +1499,7 @@
       [{:keys
         [ba-aad ba-akm embed-content?
          hash-algo sig-algo
-         embed-key-ids? embed-content?]
+         embed-key-ids? require-pq?]
 
         :or {embed-content? true}}]])}
 
@@ -1464,10 +1510,10 @@
          :keys
          [ba-aad ba-akm
           hash-algo sig-algo
-          embed-key-ids?]}
+          embed-key-ids? require-pq?]}
         (get-opts+ opts)
 
-        ckey-prv (keys/get-ckeys-sig signer-key-prv)
+        ckey-prv (keys/get-ckey-for-write signer-key-prv :prv :sig require-pq?)
         {:keys [key-prv key-id key-algo]} @ckey-prv
         ?ba-key-id (when embed-key-ids? (bytes/?str->?utf8-ba key-id))
         ?ba-em-cnt (when embed-content? ba-content)
@@ -1521,18 +1567,21 @@
   Key algorithm must support signatures.
   Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
 
+  Signed data specifies its own algorithms. Throws on data that doesn't
+  meet `:require-pq?` (see `*config*`).
+
   Signing      uses signer's asymmetric private key.
   Verification uses signer's asymmetric public  key."
 
   #_(df/reference-data-formats :signature-v1)
   {:arglists
    '([ba-signed signer-key-pub &
-      [{:keys [ba-content return ba-akm]
+      [{:keys [ba-content return ba-akm require-pq?]
         :or   {return :map}}]])}
 
   [ba-signed signer-key-pub & [opts]]
   (let [{:keys [ba-content return] :or {return :map}} opts
-        {:keys [ba-akm] :as opts+}
+        {:keys [ba-akm require-pq?] :as opts+}
         (get-opts+ opts)]
 
     (bytes/with-in [in] ba-signed
@@ -1542,6 +1591,7 @@
             _          (df/skip-flags           in)
             ?ba-aad    (df/read-dynamic-?ba     in)
             key-algo   (df/read-kid             in :key-algo)
+            _          (when (and require-pq? (not (impl/ml-dsa? key-algo))) (require-pq! "Signature" {:key-algo key-algo}))
             ?key-id    (df/read-dynamic-?str    in)
             ?ba-em-cnt (df/read-dynamic-?ba     in)
             hash-algo  (df/read-kid             in :hash-algo)
@@ -1660,7 +1710,8 @@
 
   Uses the highest-priority suitable keys, so algorithms may mix (e.g. an
   `:ml-kem-768` receiver with an `:rsa-<nbits>` sender). Throws if the
-  sender's highest-priority signing key lacks its public key.
+  sender's highest-priority signing key lacks its public key. See
+  `:require-pq?` in `*config*`.
 
   Sender's copy (`:sender-readable?`, default true):
     The sender can also decrypt the same output, via the highest-priority
@@ -1709,7 +1760,7 @@
     Options above are call options only, except `:ba-aad` and `:ba-akm`.
     And see `*config*` for details:
       `hash-algo`, `sym-cipher-algo`, `sig-algo`,
-      `embed-key-ids?`, `backup-key`, `backup-opts`.
+      `embed-key-ids?`, `backup-key`, `backup-opts`, `require-pq?`.
 
     `:embed-key-ids?` embeds the receiver's key id. Sender key ids are
     never public. An HMAC is always embedded. ML-KEM keys use the ML-KEM
@@ -1722,7 +1773,7 @@
       {:keys
        [from to sender-readable? sender-read-key
         ba-aad ba-akm hash-algo sym-cipher-algo sig-algo
-        embed-key-ids? backup-key backup-opts]}])}
+        embed-key-ids? backup-key backup-opts require-pq?]}])}
 
   ^bytes
   [ba-content opts]
@@ -1732,7 +1783,7 @@
          :keys
          [ba-aad ba-akm
           hash-algo sym-cipher-algo sig-algo
-          embed-key-ids?]}
+          embed-key-ids? require-pq?]}
         (get-opts+ opts)]
 
     (when (or (nil? from) (nil? to))
@@ -1746,8 +1797,8 @@
 
     (have? some? hash-algo sym-cipher-algo)
 
-    (let [recvr-ckey-pub (keys/get-ckeys-asym-cipher to)
-          sendr-ckey-prv (keys/get-ckeys-sig from)
+    (let [recvr-ckey-pub (keys/get-ckey-for-write to   :pub :asym-cipher require-pq?)
+          sendr-ckey-prv (keys/get-ckey-for-write from :prv :sig         require-pq?)
           sendr-ckey-pub ; Never silently sign with a lower-priority key
           (or (keys/paired-ckey-pub from sendr-ckey-prv [:asymmetric? :sig-algo])
             (let [id (.-?key-id ^taoensso.tempel.keys.ChainKey sendr-ckey-prv)]
@@ -1895,19 +1946,21 @@
     is ignored when decrypting).
 
     `:ba-akm`      - See `help:akm`, needed by both receiver and sender
-    `:backup-opts` - See `*config*`"
+    `:backup-opts` - See `*config*`
+
+    And see `*config*` for details: `require-pq?`."
 
   #_(df/reference-data-formats :encrypted-signed-with-2-keypairs-v1)
   {:arglists
    '([ba-encrypted
       {:keys [as-receiver as-sender backup-key from to sender-read-key
-              return ba-akm backup-opts]
+              return ba-akm backup-opts require-pq?]
        :or   {return :ba-content}}])}
 
   [ba-encrypted opts]
   (let [{:keys [return as-receiver as-sender backup-key from to sender-read-key]
          :or   {return :ba-content}} opts
-        {:keys [ba-akm] :as opts+} (get-opts+ opts)
+        {:keys [ba-akm require-pq?] :as opts+} (get-opts+ opts)
         role
         (cond
           (and as-receiver (nil? as-sender)   (nil? backup-key)    from  (nil? to) (nil? sender-read-key)) :receiver
@@ -1957,11 +2010,14 @@
             _ (doseq [[algo ba] [[key-algo ba-ekey0] [?copy-key-algo ?ba-copy-ekey0]]]
                 (when (impl/ml-kem? algo) (impl/ml-kem-wrap-len! algo ba)))
 
+            ml-kem? (impl/ml-kem? key-algo)
             pq?     (some impl/ml-kem? [key-algo ?copy-key-algo])
             _       (when pq? (impl/ml-kem-profile! hash-algo sym-cipher-algo))
+            _       (when (and require-pq? (not ml-kem?)) (require-pq! "Encryption" {:key-algo key-algo}))
             _       (when (and copy? (not (pq-floor? key-algo ?copy-key-algo)))
                       (truss/ex-info! "Unexpected sender copy for post-quantum data"
                         {:key-algo key-algo, :sender-copy-key-algo ?copy-key-algo}))
+            _       (when (and require-pq? ?ba-ekey1b) (keys/ml-kem-copy! key-algo ?ba-ekey1b)) ; Even if unused
 
             hmac-pass! (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv false true (if pq? :ml-kem :signed))
             sck        (impl/as-symmetric-cipher-kit sym-cipher-algo)
@@ -2015,6 +2071,7 @@
                 ba-cnt           (or (df/read-dynamic-?ba in) (byte-array 0))
                 _                (df/read-resv!           in)
                 _ (when (pos? (.available bais)) (truss/ex-info! "Unexpected trailing data" {}))
+                _ (when (and require-pq? (not (impl/ml-dsa? sendr-key-algo))) (require-pq! "Signature" {:sender-key-algo sendr-key-algo}))
                 _ (signature-algos! sendr-key-algo sig-algo nil)
 
                 signers (keys/get-ckeys (if (= role :sender) as-sender from) :pub

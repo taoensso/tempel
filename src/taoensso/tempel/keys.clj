@@ -19,7 +19,7 @@
   taoensso.tempel/decrypt-1kp) ; Private, call via var
 
 (alias 'core 'taoensso.tempel)
-(declare get-ckeys-asym-cipher keychain? keychain-ckeys)
+(declare get-ckey-for-write keychain? keychain-ckeys)
 
 ;;;; Backup keys
 
@@ -30,9 +30,10 @@
     1. (hmac ba-key0 + AKM, etc.) -> `ba-key1`
     2. (1kp-decrypt ?ba-ekey1b)   -> `ba-key1`
 
-  Data with ML-KEM `?primary-key-algo` needs an ML-KEM backup key at least as
-  strong, and hybrid if the primary is (no downgrade), see `impl/ml-kem-backup?`.
-  Uses the highest-priority such key from a backup `KeyChain`.
+  Data with ML-KEM `?primary-key-algo` needs a backup key allowed by
+  `impl/ml-kem-backup?`. So does any data with `:require-pq?` (outer or in
+  `:backup-opts`, which can't disable it). Uses the highest-priority such
+  key from a backup `KeyChain`.
   `role` is chosen by the use site, see `impl/encrypt-asymmetric`."
   ([ba-key1 encrypt-opts                       ] (get-backup-key-for-encryption ba-key1 encrypt-opts nil              :backup-key))
   ([ba-key1 encrypt-opts ?primary-key-algo     ] (get-backup-key-for-encryption ba-key1 encrypt-opts ?primary-key-algo :backup-key))
@@ -46,8 +47,10 @@
                    (->
                      encrypt-opts
                      (dissoc :ba-aad :ba-akm) ; Per-call only, global `:ba-akm` still applies
-                     (assoc  :embed-hmac? false :scheme :auto))]
-               (assoc (core/get-opts+ base-opts backup-opts)
+                     (assoc  :embed-hmac? false :scheme :auto))
+                   opts (core/get-opts+ base-opts backup-opts)]
+               (assoc opts
+                 :require-pq? (boolean (or (:require-pq? encrypt-opts) (:require-pq? opts)))
                  :backup-key nil :backup-opts nil)) ; Incl. global, prevent recursion
 
              fail! (fn [t] (truss/ex-info! "Failed to enable backup key support during encryption" {} t))
@@ -57,7 +60,7 @@
                  (when (and ml-kem-primary (keychain? backup-key))
                    (some #(when (backup-ok? (get @% :key-algo)) %)
                      (keychain-ckeys backup-key [:asym-cipher :key-pub])))
-                 (get-ckeys-asym-cipher backup-key))
+                 (get-ckey-for-write backup-key :pub :asym-cipher (:require-pq? backup-opts)))
                (catch Throwable t (fail! t)))]
 
          (when (and ml-kem-primary (not (backup-ok? (get @ckey-pub :key-algo))))
@@ -74,7 +77,8 @@
 
   Backup key must be in call opts (global is ignored), and can't be
   combined with a primary key. Otherwise a backup key in effect could
-  bypass primary key checks (logins, etc.)."
+  bypass primary key checks (logins, etc.).
+  Nested `:backup-opts` can't disable `:require-pq?`."
   ([?ba-ekey1b call-opts decrypt-opts primary-keys] (get-backup-key-for-decryption ?ba-ekey1b call-opts decrypt-opts primary-keys :backup-key))
   ([?ba-ekey1b call-opts decrypt-opts primary-keys role]
   (let [backup-key (get call-opts :backup-key)
@@ -97,9 +101,10 @@
                   (->
                     decrypt-opts
                     (dissoc :ba-aad :ba-akm)
-                    (assoc  :require-hmac? false))] ; As when encrypting
-              (assoc
-                (core/get-opts+ base-opts (get decrypt-opts :backup-opts))
+                    (assoc  :require-hmac? false)) ; As when encrypting
+                  opts (core/get-opts+ base-opts (get decrypt-opts :backup-opts))]
+              (assoc opts
+                :require-pq? (boolean (or (:require-pq? decrypt-opts) (:require-pq? opts)))
                 :backup-key nil :backup-opts nil
                 :return :ba-content))]
         (try
@@ -120,6 +125,16 @@
                     "Decrypt with the primary key/password and re-encrypt, or for trusted "
                     "offline recovery use `:backup-opts {:ignore-hmac? true}`.")
                   {} t))))))))))
+
+(defn ml-kem-copy!
+  "For `:require-pq?`. Throws unless embedded key copy `ba-ekey` declares a
+  key allowed by `impl/ml-kem-backup?` for data with `?primary-key-algo`."
+  [?primary-key-algo ba-ekey]
+  (when-not (impl/ml-kem-backup? ?primary-key-algo (df/ml-kem-envelope? ba-ekey))
+    (truss/ex-info!
+      (str "Embedded key copy isn't ML-KEM at least as strong as the primary key, "
+        "hybrid for hybrid (`:require-pq?`)")
+      {:primary-key-algo ?primary-key-algo})))
 
 ;;;; ChainKey
 
@@ -923,6 +938,22 @@
         (missing-ckey! {:key-type key-type, :key-algo idx, :key-id ?key-id}))
       [(-chainkey key-type ?key-algo needs nil x)])))
 
+(defn get-ckey-for-write
+  "Returns highest-priority `ChainKey` of `key-type` ∈ #{:prv :pub} with
+  capability `idx` ∈ #{:asym-cipher :sig}, post-quantum when `require-pq?`."
+  [x key-type idx require-pq?]
+  (let [get-ckey #(case idx :asym-cipher (get-ckeys-asym-cipher x) :sig (get-ckeys-sig x))]
+    (if-not require-pq?
+      (get-ckey)
+      (let [needs [:asymmetric? (case idx :asym-cipher :asym-cipher-algo :sig :sig-algo) :pq-level]
+            pq?   #(when (impl/key-algo? (.-key-algo ^ChainKey %) needs) %)]
+        (or
+          (if (keychain? x)
+            (some pq? (keychain-ckeys x [idx (case key-type :prv :key-prv :pub :key-pub)]))
+            (pq? (get-ckey)))
+          (truss/ex-info! (str "No post-quantum " (if (= idx :sig) "signing" "encryption") " key available (`:require-pq?`)")
+            {:key-type key-type}))))))
+
 (defn paired-ckey-pub
   "Returns ?public `ChainKey` from the same `KeyChain` entry or `KeyPair` as
   given private one. Public keys are never derived (private keys may be
@@ -1090,7 +1121,8 @@
 
     And see `*config*` for details:
       `hash-algo`, `sym-cipher-algo`, `pbkdf-algo`, `pbkdf-nwf`,
-      `embed-key-ids?`, `embed-hmac?`, `backup-key`, `backup-opts`."
+      `embed-key-ids?`, `embed-hmac?`, `backup-key`, `backup-opts`,
+      `require-pq?`."
 
   #_(df/reference-data-formats :encrypted-keychain-v1)
   {:arglists
@@ -1101,7 +1133,7 @@
          hash-algo sym-cipher-algo
          pbkdf-algo pbkdf-nwf
          embed-key-ids? embed-hmac?
-         backup-key backup-opts]}]])}
+         backup-key backup-opts require-pq?]}]])}
 
   ^bytes
   [keychain & [opts]]
@@ -1113,14 +1145,14 @@
           ba-aad ba-akm
           hash-algo sym-cipher-algo
           pbkdf-algo pbkdf-nwf
-          embed-key-ids? embed-hmac?
+          embed-key-ids? embed-hmac? require-pq?
           #_backup-key #_backup-opts]}
         (core/get-opts+ opts)
 
         _ (have? some? hash-algo sym-cipher-algo)
         _ (max-1-key! password key-sym key-pub)
 
-        ?ckey-pub (when key-pub (get-ckeys-asym-cipher key-pub)) ; Resolve once
+        ?ckey-pub (when key-pub (get-ckey-for-write key-pub :pub :asym-cipher require-pq?)) ; Resolve once
         ?key-algo (when ?ckey-pub (get @?ckey-pub :key-algo))
         ml-kem?   (impl/ml-kem? ?key-algo)
         [hash-algo sym-cipher-algo] (if ml-kem? (impl/ml-kem-profile hash-algo sym-cipher-algo) [hash-algo sym-cipher-algo])
@@ -1221,6 +1253,7 @@
     `:map`        - Returns {:keys [keychain ba-aad ba-content]} map
 
   May instead be given a `:backup-key` (see `*config*`), throws if incorrect.
+  Throws on data that doesn't meet `:require-pq?` (see `*config*`).
 
   See `keychain-encrypt` for details.
   See Tempel Wiki for detailed usage info, common patterns, examples, etc."
@@ -1228,13 +1261,13 @@
   #_(df/reference-data-formats :encrypted-keychain-v1)
   {:arglists
    '([ba-encrypted-keychain &
-      [{:keys [password key-sym key-prv return ba-akm backup-key backup-opts ignore-hmac? pbkdf-nwf-max]
+      [{:keys [password key-sym key-prv return ba-akm backup-key backup-opts ignore-hmac? pbkdf-nwf-max require-pq?]
         :or   {return :keychain}}]])}
 
   [ba-encrypted-keychain & [opts]]
   (let [ba-ekc (have enc/bytes? ba-encrypted-keychain)
         {:keys [password key-sym key-prv return] :or {return :keychain}} opts
-        {:keys [ba-akm backup-key backup-opts ignore-hmac?] :as opts+}
+        {:keys [ba-akm backup-key backup-opts ignore-hmac? require-pq?] :as opts+}
         (core/get-opts+ opts)]
 
     (impl/ba-akm! ba-akm) ; Throw, don't return nil as for a bad key
@@ -1264,11 +1297,13 @@
 
             ml-kem-algo  (df/ml-kem-envelope? ?ba-ekey0) ; Primary key-algo
             _            (when ml-kem-algo (impl/ml-kem-profile! hash-algo sym-cipher-algo))
+            _            (when (and require-pq? ?ba-ekey0)  (ml-kem-copy! nil         ?ba-ekey0))  ; Even if unused
+            _            (when (and require-pq? ?ba-ekey1b) (ml-kem-copy! ml-kem-algo ?ba-ekey1b)) ; Even if unused
             _            (when (and ml-kem-algo key-prv) (impl/require-ml-kem! ml-kem-algo))
             hmac-pass!
             (impl/ehmac-checker ehmac* ba-ekc hash-algo ba-iv ignore-hmac?
               true
-              (when (or ml-kem-algo (and (:backup-key opts) (df/ml-kem-envelope? ?ba-ekey1b))) :ml-kem))
+              (when (or ml-kem-algo (and (or require-pq? (:backup-key opts)) (df/ml-kem-envelope? ?ba-ekey1b))) :ml-kem))
 
             sck (impl/as-symmetric-cipher-kit sym-cipher-algo)
             ?ba-key1b (get-backup-key-for-decryption ?ba-ekey1b opts opts+ [password key-sym key-prv])

@@ -193,8 +193,8 @@
          (let [alice  (tempel/keychain {:only? true, :asymmetric-keypairs [algo :ml-dsa-65]})
                bob    (kps kp1)
                backup (kps kp2)
-               dec    tempel/decrypt-signed-with-2-keypairs
-               ba     (tempel/encrypt-signed-with-2-keypairs cnt {:from alice, :to (pub bob), :backup-key (pub backup)})]
+               dec    #(tempel/decrypt-signed-with-2-keypairs %1 (assoc %2 :require-pq? true))
+               ba     (tempel/encrypt-signed-with-2-keypairs cnt {:from alice, :to (pub bob), :backup-key (pub backup), :require-pq? true})]
            [(is (= algo (:key-algo (tempel/public-data ba))))
             (is (ba= cnt (dec ba {:as-receiver bob, :from (pub alice)})))
             (is (ba= cnt (dec ba {:as-sender alice, :to (pub bob)})))
@@ -231,6 +231,7 @@
           e1   (fn [k c] (tempel/encrypt-with-1-keypair cnt k {:backup-key c}))
           esig (fn [k c] (tempel/encrypt-signed-with-2-keypairs cnt {:from sig, :to k, :sender-read-key c}))
           ;; Envelopes with a well-formed copy that writers would refuse
+          e1*   (fn [k c] (with-redefs [keys/get-backup-key-for-encryption (constantly (tempel/encrypt-with-1-keypair (impl/rand-ba 32) c {:scheme :auto}))] (e1 k nil)))
           esig* (fn [k c] (with-redefs [tempel/sender-copy-ckey-pub (constantly (first (keys/get-ckeys c :pub :asym-cipher [:asymmetric? :asym-cipher-algo] nil)))] (esig k nil)))]
 
       [(doseq [[k c] [[hyb hyb] [k768 hyb]]]
@@ -240,6 +241,7 @@
        (doseq [[k c] [[hyb k768] [hyb k1024] [k1024 hyb]]]
          [(is (throws? :ex-info "at least as strong"           (e1   k c)))
           (is (throws? :ex-info "Sender-readable output needs" (esig k c)))
+          (is (throws? :ex-info "Embedded key copy" (tempel/decrypt-with-1-keypair (e1* k c) k {:require-pq? true})) "Reader")
           (is (throws? :ex-info "sender copy for post-quantum"     (tempel/decrypt-signed-with-2-keypairs (esig* k c) {:as-receiver k, :from sig})) "Reader")])
 
        (let [bkc (reduce tempel/keychain-add-asymmetric-keypair (tempel/keychain {:empty? true}) [hyb k1024])] ; Last has top priority
@@ -259,6 +261,8 @@
             (tempel/decrypt-with-1-keypair msg kp {:ignore-hmac? true})))
       (is (throws? :ex-info "Missing HMAC: always required for data with ML-KEM"
             (tempel/decrypt-with-symmetric-key sym nil (assoc opts :ignore-hmac? true))))
+      (is (throws? :ex-info "Missing HMAC: always required for data with ML-KEM"
+            (tempel/decrypt-with-symmetric-key sym (byte-array 32) {:require-pq? true, :ignore-hmac? true})) "Unused copy")
       (is (throws? :ex-info "Missing HMAC in embedded ML-KEM backup key copy"
             (keys/get-backup-key-for-decryption copy opts opts [nil]))))))
 
@@ -300,21 +304,31 @@
 
           [alice bob carol] (repeatedly 3 #(kc :ml-kem-768 :ml-dsa-65 :rsa-1024)) ; Mixed, classical top priority
           as-bob   (fn [ba bob & [opts]] (dec ba (merge {:as-receiver bob, :from (pub alice)} opts)))
+          ba-pq    (enc alice (pub bob) {:require-pq? true})
           ba-cl    (enc alice (pub bob))
           bob-pq   (kc :ml-kem-768)
           ba-mixed (enc alice (pub bob-pq)) ; ML-KEM receiver, RSA sender
           backup   (kc :ml-kem-768)]
 
-      [(is (= [:rsa-1024 :ml-kem-768] (mapv algo [ba-cl ba-mixed])) "Default follows priority")
+      [(is (= [:ml-kem-768 :rsa-1024 :ml-kem-768] (mapv algo [ba-pq ba-cl ba-mixed])) "Default follows priority")
+       (is (= ok (as-bob ba-pq bob {:require-pq? true})))
        (is (= ok (as-bob ba-cl bob)))
        (is (= ok (as-bob ba-mixed bob-pq)))
+       (is (= ok (dec ba-pq    {:as-sender alice, :to (pub bob), :require-pq? true})) "Sender's copy")
        (is (= ok (dec ba-mixed {:as-sender alice})) "Sender's copy uses highest-priority ML-KEM key")
-       (is (throws? :ex-info "Failed to verify"  (as-bob ba-mixed bob-pq {:from (pub carol)})) "Wrong sender")
-       (is (throws? :ex-info "Failed to decrypt" (as-bob ba-mixed carol)) "Wrong receiver")
-       (let [bob2 (tempel/keychain-add-asymmetric-keypair bob-pq :ml-kem-768)] ; Rotated, old entry kept
-         [(is (= ok (as-bob ba-mixed                bob2)) "Old data after rotation")
-          (is (= ok (as-bob (enc alice (pub bob2)) bob2)) "New data after rotation")
-          (is (= ok (dec ba-mixed {:as-sender alice, :to (pub bob2)})) "Rotated receiver, as sender")])
+       (is (throws? :ex-info "Encryption isn't post-quantum" (as-bob ba-cl    bob    {:require-pq? true})) "Classical receiver")
+       (is (throws? :ex-info "Signature isn't post-quantum"  (as-bob ba-mixed bob-pq {:require-pq? true})) "Classical sender")
+       (is (throws? :ex-info "Failed to verify"  (as-bob ba-pq bob {:from (pub carol)})) "Wrong sender")
+       (is (throws? :ex-info "Failed to decrypt" (as-bob ba-pq carol)) "Wrong receiver")
+       (is (throws? :ex-info "No post-quantum encryption key" (enc alice (pub (kc :rsa-1024)) {:require-pq? true})) "No PQ receiver key")
+       (is (throws? :ex-info "No post-quantum signing key"    (enc (kc :rsa-1024) (pub bob) {:require-pq? true})) "No PQ sender key")
+       (let [entry (-> (pub (kc :rsa-1024)) deref first val)]
+         [(is (throws? :ex-info "No post-quantum encryption key" (enc alice (:key-pub entry) {:require-pq? true})) "Classical `ChainKey`")
+          (is (throws? :ex-info "No post-quantum encryption key" (enc alice entry           {:require-pq? true})) "Classical `KeyChain` entry")])
+       (let [bob2 (tempel/keychain-add-asymmetric-keypair bob :ml-kem-768)] ; Rotated, old entry kept
+         [(is (= ok (as-bob ba-pq                          bob2 {:require-pq? true})) "Old data after rotation")
+          (is (= ok (as-bob (enc alice (pub bob2) {:require-pq? true}) bob2 {:require-pq? true})) "New data after rotation")
+          (is (= ok (dec ba-pq {:as-sender alice, :to (pub bob2)})) "Rotated receiver, as sender")])
 
        (testing "Sender's copy is never weaker than receiver's ML-KEM key"
          (let [[k768 r768 d65 x] (map tempel/keypair-create [:ml-kem-768 :ml-kem-768 :ml-dsa-65 :x25519])
@@ -326,20 +340,96 @@
             (is (throws? :ex-info "Sender-readable output needs" (enc d65 (pk k768) {:sender-read-key (pk x)})) "Classical key")
             (is (= ok (as-bob (enc d65 (pk k768) {:sender-readable? false}) k768 {:from d65})))
             (let [ba (with-redefs [tempel/sender-copy-ckey-pub (constantly x-ckey)] (enc d65 (pk k768)))]
-              [(is (throws? :ex-info "sender copy for post-quantum" (as-bob ba k768 {:from d65})) "Reader")
+              [(is (throws? :ex-info "sender copy for post-quantum" (as-bob ba k768 {:from d65})) "Reader, without `:require-pq?`")
                (is (throws? :ex-info "sender copy for post-quantum" (dec ba {:as-sender d65, :sender-read-key x})))])
             (when (jca? "ML-KEM-1024")
               (is (throws? :ex-info "Sender-readable output needs" (enc alice (pk (tempel/keypair-create :ml-kem-1024)))) "Weaker ML-KEM key"))]))
 
+       (testing "Recovery copy policy, checked on all reads with `:require-pq?`"
+         (let [with-copy ; Envelope with given recovery copy
+               (fn [ba-copy] (with-redefs [keys/get-backup-key-for-encryption (constantly ba-copy)]
+                               (enc alice (pub bob) {:require-pq? true})))
+               ba-cl   (with-copy (tempel/encrypt-with-1-keypair (impl/rand-ba 32) (kc :rsa-1024) {:scheme :auto}))]
+           [(is (throws? :ex-info "Embedded key copy" (as-bob ba-cl bob {:require-pq? true})) "Classical copy")
+            (is (= ok (as-bob ba-cl bob)) "Unused copy, without `:require-pq?`")]))
+
        (testing "Backup key"
-         (let [ba (enc alice (pub bob-pq) {:backup-key (pub backup), :backup-opts {:ba-aad (as-ba "recovery")}})]
-           [(is (= ok (as-bob ba bob-pq)))
-            (is (= ok (dec ba {:backup-key backup, :from (pub alice), :to (pub bob-pq)})))
-            (is (throws? :ex-info "Failed to verify" (dec ba {:backup-key backup, :from (pub carol), :to (pub bob-pq)})))
-            (is (throws? :ex-info "needs an ML-KEM `:backup-key`" (enc alice (pub bob-pq) {:backup-key (kc :rsa-1024)})))
+         (let [ba (enc alice (pub bob) {:require-pq? true, :backup-key (pub backup), :backup-opts {:ba-aad (as-ba "recovery")}})]
+           [(is (= ok (as-bob ba bob {:require-pq? true})))
+            (is (= ok (dec ba {:require-pq? true, :backup-key backup, :from (pub alice), :to (pub bob)})))
+            (is (throws? :ex-info "Failed to verify" (dec ba {:backup-key backup, :from (pub carol), :to (pub bob)})))
+            (is (throws? :ex-info "No post-quantum encryption key" (enc alice (pub bob) {:require-pq? true, :backup-key (kc :rsa-1024)})))
             (let [mixed (kc :ml-kem-768 :rsa-1024) ; Classical top priority
-                  ba    (enc alice (pub bob-pq) {:backup-key (pub mixed)})]
-              (is (= ok (dec ba {:backup-key mixed, :from (pub alice), :to (pub bob-pq)})) "Mixed backup keychain"))]))])))
+                  ba    (enc alice (pub bob) {:require-pq? true, :backup-key (pub mixed)})]
+              (is (= ok (dec ba {:require-pq? true, :backup-key mixed, :from (pub alice), :to (pub bob)})) "Mixed backup keychain"))]))
+
+       (when (and (jca? "ML-KEM-1024") (jca? "ML-DSA-87"))
+         (testing "`:require-pq?` sender's copy is at least as strong as receiver's key, never classical"
+           (let [[k768 k1024 d65 d87 rsa] (map tempel/keypair-create [:ml-kem-768 :ml-kem-1024 :ml-dsa-65 :ml-dsa-87 :rsa-1024])
+                 kps #(reduce tempel/keychain-add-asymmetric-keypair (tempel/keychain {:empty? true}) %&) ; Last has top priority
+                 ba  (enc (kps k1024 k768 d87 d65 rsa) (pub (kps k768 k1024 rsa)) {:require-pq? true})]
+             [(is (= ok (as-bob ba k1024 {:from d65, :require-pq? true})))
+              (is (= ok (dec ba {:as-sender d65, :sender-read-key k1024})) "Sender's copy isn't the top-priority k768")
+              (is (throws? (as-bob ba k1024 {:from d87})) "Other sender key")])))])))
+
+(deftest _require-pq
+  (let [rsa  (tempel/keypair-create :rsa-1024)
+        cnt  (as-ba "cnt")
+        pq   {:require-pq? true}
+        algo #(:key-algo (tempel/public-data %))
+        kps  #(reduce tempel/keychain-add-asymmetric-keypair (tempel/keychain {:empty? true}) %&) ; Last has top priority
+        e1   (fn [k opts]    (tempel/encrypt-with-1-keypair cnt k opts))
+        d1   (fn [ba k opts] (tempel/decrypt-with-1-keypair ba k opts))
+        sig  (fn [k opts]    (tempel/sign cnt k opts))
+        ver  (fn [ba k opts] (tempel/signed ba k (assoc opts :return :ba-content)))]
+
+    [(testing "Classical keys, including on JVMs without a PQ provider"
+       [(doseq [k [rsa (kps rsa)]]
+          (is (throws? :ex-info (e1 k pq)))
+          (is (throws? :ex-info (sig k pq))))
+        (is (throws? :ex-info "Encryption isn't post-quantum" (d1 (e1 rsa nil) rsa pq)))
+        (is (throws? :ex-info "Encryption isn't post-quantum" (d1 (e1 rsa {:scheme :auto, :embed-hmac? false}) rsa pq)) "Simple scheme")
+        (is (throws? :ex-info "Signature isn't post-quantum"  (ver (sig rsa nil) rsa pq)))
+        (let [no-pq {:require-pq? false}
+              kc    (tempel/keychain {:only? true, :symmetric-keys [:random]})
+              ba-pw (tempel/encrypt-with-password cnt "pwd" {:backup-key rsa, :pbkdf-nwf :ref-10-msecs})]
+          (binding [tempel/*config* (assoc tempel/*config* :require-pq? true)]
+            [(is (throws? :ex-info "Signature isn't post-quantum" (ver (sig rsa no-pq) rsa nil)) "Config")
+             (is (ba= cnt (ver (sig rsa no-pq) rsa no-pq)) "Call option overrides config")
+             (is (throws? :ex-info "No post-quantum encryption key" (tempel/encrypt-with-password cnt "pwd" {:backup-key rsa})) "Password, backup")
+             (is (throws? :ex-info "No post-quantum encryption key" (tempel/encrypt-with-symmetric-key cnt kc {:backup-key rsa})) "Symmetric key, backup")
+             (is (throws? :ex-info "Failed to prepare" (e1 "not a key" nil)) "Other errors kept")
+             (let [ba (tempel/encrypt-with-password cnt "pwd" {:embed-hmac? false, :pbkdf-nwf :ref-10-msecs})]
+               (is (and (not (:has-hmac? (tempel/public-data ba))) (ba= cnt (tempel/decrypt-with-password ba "pwd"))) "No HMAC needed"))
+             (is (throws? :ex-info "Embedded key copy" (tempel/decrypt-with-password ba-pw "pwd")) "Unused backup copy")
+             (is (throws? :ex-info "Embedded key copy" (tempel/decrypt-with-password ba-pw nil {:backup-key rsa, :backup-opts no-pq})) "Nested opts can't disable")
+             (is (ba= cnt (tempel/decrypt-with-password ba-pw "pwd" no-pq)))
+             (is (throws? :ex-info "No post-quantum encryption key" (tempel/keychain-encrypt kc {:key-pub rsa})))
+             (is (throws? :ex-info "Embedded key copy" (tempel/keychain-decrypt (tempel/keychain-encrypt kc (assoc no-pq :key-pub rsa)) {:key-prv rsa})))]))])
+
+     (when (every? jca? ["ML-KEM-768" "ML-KEM-1024" "ML-DSA-65" "ML-DSA-87"])
+       (let [[k768 k1024 d65 d87] (map tempel/keypair-create [:ml-kem-768 :ml-kem-1024 :ml-dsa-65 :ml-dsa-87])
+             mixed (kps k768 k1024 d65 d87 rsa)]
+         [(is (= [:rsa-1024 :rsa-1024] (mapv algo [(e1 mixed nil) (sig mixed nil)])) "Default follows priority")
+          (doseq [[kc kem dsa] [[mixed :ml-kem-1024 :ml-dsa-87] [(kps k1024 k768 d87 d65 rsa) :ml-kem-768 :ml-dsa-65]]]
+            (let [ba-enc (e1 kc pq), ba-sig (sig kc pq)]
+              [(is (= [kem dsa] (mapv algo [ba-enc ba-sig])) "Highest-priority eligible keys")
+               (is (ba= cnt (d1 ba-enc kc pq)))
+               (is (ba= cnt (ver ba-sig kc pq)))
+               (is (throws? :ex-info "Signature isn't post-quantum" (ver (sig kc nil) kc pq)) "Mixed verifier")
+               (is (= kc (tempel/keychain-decrypt (tempel/keychain-encrypt kc (assoc pq :key-pub kc)) (assoc pq :key-prv kc))) "Encrypted `KeyChain`")]))
+          (is (ba= cnt (d1 (e1 k768 (assoc pq :backup-key mixed)) nil (assoc pq :backup-key mixed))))
+          (doseq [[opts k] [[(assoc pq :backup-key mixed) mixed]
+                            [{:backup-key mixed, :backup-opts pq} mixed]]] ; Nested `:require-pq?` only
+            (is (ba= cnt (tempel/decrypt-with-password (tempel/encrypt-with-password cnt "pwd" (assoc opts :pbkdf-nwf :ref-10-msecs)) nil (assoc pq :backup-key k)))))
+          (is (throws? :ex-info "Encryption isn't post-quantum" (d1 (e1 rsa {:backup-key k768}) nil (assoc pq :backup-key k768))))
+          (let [wrap impl/encrypt-asymmetric
+                ba   (with-redefs [impl/encrypt-asymmetric (fn [alg k pub cnt role]
+                                                             (if (= role :message) (byte-array 32) (wrap alg k pub cnt role)))]
+                       (e1 k768 {:backup-key mixed}))]
+            (is (throws? :ex-info "ML-KEM wrapper length" (d1 ba nil (assoc pq :backup-key mixed))) "Malformed primary"))
+          (is (nil? (ver (sig d65 pq) (tempel/keypair-create :ml-dsa-65) pq)) "Bad signature")
+          (is (throws? :ex-info "encoded key bytes without their key algorithm" (e1 (.getEncoded (.getPublic ^java.security.KeyPair k1024)) pq)) "Bare key bytes")]))]))
 
 (deftest _ml-kem-backup-strength
   (when (every? jca? ["ML-KEM-768" "ML-KEM-1024" "ML-DSA-65"])
@@ -364,4 +454,16 @@
                  (is (ba= cnt (d1 (e1 k bkc) b)) "Unsigned")
                  (is (= kc (tempel/keychain-decrypt (tempel/keychain-encrypt kc {:key-pub k, :backup-key bkc}) {:backup-key b})) "KeyChain")
                  (is (ba= cnt (dsig (esig k {:backup-key bkc}) k b)) "Signed"))
-               (is (ba= cnt (d1 (e1 rsa bkc) rsa)) "Classical primary uses top priority")]))])])))
+               (is (ba= cnt (d1 (e1 rsa bkc) rsa)) "Classical primary uses top priority")]))])
+
+       (testing "With `:require-pq?`, readers reject weaker copies, even when unused"
+         (let [copy  (tempel/encrypt-with-1-keypair (impl/rand-ba 32) b768 {:scheme :auto}) ; Well-formed ML-KEM-768 copy
+               write (fn [f k] (with-redefs [keys/get-backup-key-for-encryption (fn [_ o & _] (when (:backup-key o) copy))] (f k)))
+               pq    {:require-pq? true}
+               b     {:backup-key b768}]
+           (doseq [[f-enc f-dec] [[#(tempel/encrypt-with-1-keypair cnt % b) #(tempel/decrypt-with-1-keypair %1 %2 %3)]
+                                  [#(tempel/keychain-encrypt kc (assoc b :key-pub %)) #(tempel/keychain-decrypt %1 (assoc %3 :key-prv %2))]
+                                  [#(esig % b) #(tempel/decrypt-signed-with-2-keypairs %1 (assoc %3 :as-receiver %2, :from sig))]]]
+             (is (some? (f-dec (write f-enc k768)  k768  pq)) "Control")
+             (is (some? (f-dec (write f-enc k1024) k1024 {})) "Without `:require-pq?`")
+             (is (throws? :ex-info "Embedded key copy" (f-dec (write f-enc k1024) k1024 pq))))))])))
