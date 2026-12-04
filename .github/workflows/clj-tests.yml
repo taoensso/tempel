@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: ['17', '21', '25']
+        # 17.0.12.7.1: newest Corretto 17 without javax.crypto.KEM, ML-KEM, ML-DSA
+        java: ['17.0.12.7.1', '17', '21', '25']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
