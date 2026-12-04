@@ -516,6 +516,34 @@
 
                 (is (empty? (keychain->prv-keys (:keychain (pd ba-enc)))) "No private keys in public KeyChain")]))))))])
 
+(deftest _keychain-add-missing-recommended-keys
+  (let [opts {:symmetric-keys [:random], :asymmetric-keypairs [:dh-2048]}
+        add  #(tempel/keychain-add-missing-recommended-keys % opts)
+        kc   (tempel/keychain opts)
+        ex   (tempel/keychain-add-asymmetric-keypair (tempel/keychain {:empty? true})
+               :dh-3072 {:key-id "old", :priority 65535})
+        kc2  (add ex)
+        msg  (as-ba "cnt")]
+    [(is (identical? kc (add kc)) "Retry preserves the original chain")
+     (is (identical? kc2 (add kc2)))
+     (is (= {:keychain kc, :changed? false, :key-ids []}
+           (tempel/keychain-add-missing-recommended-keys kc (assoc opts :return :map))))
+     (is (throws? :ex-info "without secret keys"
+           (add (tempel/keychain-thaw-public (tempel/keychain-freeze-public kc)))))
+     (is (throws? :ex-info "without secret keys"
+           (add (tempel/keychain-thaw-public (tempel/keychain-freeze-public (tempel/keychain {:only? true, :symmetric-keys [:random]})))))
+       "Empty public export of a symmetric-only owner")
+     (is (ba= msg (tempel/decrypt-with-2-keypairs
+                    (tempel/encrypt-with-2-keypairs msg kc kc2) kc kc2))
+       "Different DH groups are not interchangeable")
+     (is (contains? @(tempel/keychain-thaw-public (tempel/keychain-freeze-public kc2)) "old")
+       "Upgraded chain remains serializable at the priority limit")
+     (let [id (some (fn [[id entry]] (when (= (:key-algo entry) :dh-2048) id)) @kc)
+           retired (tempel/keychain-remove kc id)
+           kc3     (add retired)]
+       [(is (= (get-in @kc [id :key-prv]) (get-in @kc3 [id :key-prv])) "Historical private key retained")
+        (is (some #(and (:key-pub %) (= (:key-algo %) :dh-2048)) (vals @kc3)) "Fresh complete pair")])]))
+
 ;;;; Core API
 
 (do

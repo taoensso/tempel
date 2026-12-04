@@ -166,6 +166,17 @@
 (enc/def-print-impl [ck ChainKey] (str "#" ck))
 (defn ^:public chainkey? [x] (instance? ChainKey x))
 
+(defn- random-sym-len
+  "Returns ?byte length of new random symmetric key for given template."
+  [x]
+  (case x
+    ;; Specific sizes currently undocumented
+    :random         impl/default-sym-key-len
+    :random-128-bit (bytes/n-bits->n-bytes 128)
+    :random-256-bit (bytes/n-bits->n-bytes 256)
+    :random-512-bit (bytes/n-bits->n-bytes 512)
+    nil))
+
 (defn- -chainkey [key-type ?key-algo ?needs ?key-id x-key]
   (let [fail!
         (fn [cause]
@@ -224,16 +235,8 @@
 
         :sym
         (enc/cond
-          (and ?key-id ; Only for `KeyChain` entries, else new key would be lost
-            (contains? #{:random :random-128-bit :random-256-bit :random-512-bit} x-key))
-          (let [ba-len
-                (case x-key
-                  ;; Specific sizes currently undocumented
-                  :random         impl/default-sym-key-len
-                  :random-128-bit (bytes/n-bits->n-bytes 128)
-                  :random-256-bit (bytes/n-bits->n-bytes 256)
-                  :random-512-bit (bytes/n-bits->n-bytes 512))]
-            (ChainKey. :sym :symmetric nil ?key-id (impl/rand-ba ba-len)))
+          :if-let [ba-len (when ?key-id (random-sym-len x-key))] ; Only for `KeyChain` entries, else new key would be lost
+          (ChainKey. :sym :symmetric nil ?key-id (impl/rand-ba ba-len))
 
           (enc/bytes? x-key)
           (if (>= (alength ^bytes x-key) impl/default-sym-key-len)
@@ -587,6 +590,110 @@
       :asymmetric-keypairs
       [(impl/keypair-create :rsa-1024)
        (impl/keypair-create  :dh-1024)]}))
+
+(defn- covers-key-algo? [actual requested]
+  (or (= actual requested)
+    (let [a (impl/key-algo-info actual), r (impl/key-algo-info requested)]
+      (and (:pq-level a) (:pq-level r) (= (:kf-algo a) (:kf-algo r))
+        (>= (long (:pq-level a)) (long (:pq-level r)))))))
+
+(defn- recommended-additions [mkc recs]
+  (let [entries (filterv :key-algo (vals mkc))
+        present?
+        (fn [{:keys [algo len]}]
+          (some (fn [{:keys [key-algo key-sym key-prv key-pub]}]
+                  (if len
+                    (and key-sym (>= (alength ^bytes (.-key-cnt ^ChainKey key-sym)) (long len)))
+                    (and key-prv key-pub (covers-key-algo? key-algo algo))))
+            entries))
+        missing    (into [] (remove present?) recs)
+        classical? (fn [{:keys [algo len]}] (not (or len (:pq-level (impl/key-algo-info algo)))))
+        ps         (map #(or (:priority %) 0) entries)]
+
+    ;; New classical keys go below all existing keys, others above. Normalized on return.
+    (loop [[rec & more :as todo] missing
+           lo  (-' (reduce min 0 ps) (count (filter classical? missing)))
+           hi  (inc' (reduce max -1 ps))
+           out []]
+      (cond
+        (empty? todo)    out
+        (classical? rec) (recur more (inc' lo) hi (conj out (assoc rec :priority lo)))
+        :else            (recur more lo (inc' hi) (conj out (assoc rec :priority hi)))))))
+
+(defn ^:public keychain-add-missing-recommended-keys
+  "Returns a ?new `KeyChain` with any missing recommended key types added
+  (e.g. to upgrade an owner `KeyChain` created by an older Tempel version),
+  or the given `KeyChain` when nothing's missing.
+
+  Recommended types are what `keychain` would create from `:symmetric-keys`
+  and `:asymmetric-keypairs` (call options over `*config*`), which must be
+  generation templates (e.g. `:random`, `:ml-kem-768`).
+
+  A type is present when the `KeyChain` has:
+    - Symmetric: a key at least as long as the longest template.
+    - Asymmetric: a complete (private AND public) keypair of the same algo,
+      or of an at least as strong post-quantum algo of the same family
+      (e.g. `:ml-kem-1024` or `:ml-kem-768-x25519` for `:ml-kem-768`).
+      So a pure ML-KEM keypair at least as strong counts as present for
+      `:ml-kem-768-x25519`: to move to the hybrid, add it with
+      `keychain-add-asymmetric-keypair`.
+
+  New post-quantum and symmetric keys get priority above all existing keys,
+  new classical keys below them, each in configured order (later = preferred).
+  Existing keys keep their ids and relative priorities.
+
+  Throws for a `KeyChain` without secret keys (e.g. a public one), or when
+  any key can't be created (e.g. post-quantum keys without JVM support),
+  never adding only some.
+
+  With `{:return :map}`, returns {:keys [keychain changed? key-ids]}, with
+  new key ids in template order.
+
+  Persist the new private `KeyChain` before publishing its new public keys.
+
+  And see `*config*` for details:
+    `symmetric-keys`, `asymmetric-keypairs`, `keypair-creator`."
+
+  {:arglists '([keychain & [{:keys [symmetric-keys asymmetric-keypairs keypair-creator return]}]])}
+  [keychain & [opts]]
+  (have? keychain? keychain)
+  (let [{:keys [return] :or {return :keychain}} opts
+        _ (when-not (#{:keychain :map} return)
+            (truss/unexpected-arg! return {:expected #{:keychain :map}, :context `keychain-add-missing-recommended-keys}))
+        {:keys [symmetric-keys asymmetric-keypairs keypair-creator]} (core/get-opts+ opts)
+        _ (when-not (:secret? (keychain-info keychain))
+            (truss/ex-info! "Can't add keys to a `KeyChain` without secret keys, give its owner's private `KeyChain`" {}))
+
+        template!
+        (fn [x] (truss/ex-info! "Recommended keys must be generation templates like `:random` or `:ml-kem-768`"
+                  {:given (if (keyword? x) x {:type (type x)})}))
+
+        len!  #(or (random-sym-len %) (template! %))
+        recs
+        (into
+          (if-let [xs (seq symmetric-keys)]
+            (let [x (apply max-key len! xs)] [{:x x, :algo :symmetric, :len (len! x)}])
+            [])
+          (map (fn [x]
+                 (when-not (and (keyword? x) (not (:wild? (impl/key-algo-info x)))) (template! x))
+                 {:x x, :algo (impl/key-algo! x [:asymmetric?])}))
+          (distinct asymmetric-keypairs))
+        additions (recommended-additions @keychain recs)
+        [kc ids]
+        (reduce (fn [[kc ids] {:keys [x len priority]}]
+                  (let [opts {:priority priority, :keypair-creator keypair-creator, :return :map}
+                        {:keys [keychain key-id]}
+                        (if len (keychain-add-symmetric-key kc x opts) (keychain-add-asymmetric-keypair kc x opts))]
+                    [keychain (conj ids key-id)]))
+          [keychain []] additions)
+        fits? (fn [{:keys [priority]}] (or (nil? priority) (and (integer? priority) (<= 0 priority 65535))))
+        kc    (if (or (empty? ids) (every? fits? (vals @kc))) kc (keychain-normalize-priorities kc))]
+
+    (case return
+      :keychain kc
+      :map {:keychain kc, :changed? (boolean (seq ids)), :key-ids ids})))
+
+(comment (keychain-add-missing-recommended-keys (keychain {:asymmetric-keypairs [:rsa-3072 :dh-3072]})))
 
 ;;;; State utils
 
