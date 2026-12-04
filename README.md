@@ -80,6 +80,7 @@ See for intro and usage:
 ;; `KeyChain`s also support:
 ;;   - `encrypt-with-1-keypair`
 ;;   - `encrypt-with-2-keypairs`
+;;   - `encrypt-signed-with-keypairs`
 ;;   - `sign`
 
 ;; See docstrings and/or wiki for more info!

@@ -1011,6 +1011,50 @@
    (keypair-info (:key-prv (keypair-create* :ec-secp384r1)))
    (keypair-info nil)])
 
+(let [curves ; {<key-algo> <delay [ECParameterSpec ba-spki-prefix]>}
+      (enc/map-vals
+        (fn [[std-name hex]]
+          (delay
+            (let [ap (java.security.AlgorithmParameters/getInstance "EC")]
+              (.init ap (java.security.spec.ECGenParameterSpec. std-name))
+              [(.getParameterSpec ap java.security.spec.ECParameterSpec)
+               (.parseHex (java.util.HexFormat/of) hex)])))
+        {:ec-secp256r1 ["secp256r1" "3059301306072a8648ce3d020106082a8648ce3d030107034200"]
+         :ec-secp384r1 ["secp384r1" "3076301006072a8648ce3d020106052b81040022036200"]
+         :ec-secp521r1 ["secp521r1" "30819b301006072a8648ce3d020106052b8104002303818600"]})]
+
+  (defn ec-pub-spki
+    "Returns DER SubjectPublicKeyInfo byte[] for given NIST curve public key, independent
+    of provider: RFC 5480 named curve with uncompressed fixed-width point. Throws if key's
+    domain parameters don't fully match the named curve."
+    ^bytes [^java.security.interfaces.ECPublicKey key]
+    (let [[^java.security.spec.ECParameterSpec spec ^bytes prefix] @(get curves (keypair-algo key))
+          params (.getParams key)
+          p      (.getP ^java.security.spec.ECFieldFp (.getField (.getCurve spec)))
+          n      (quot (+ (.bitLength p) 7) 8)
+          x      (.getAffineX (.getW key))
+          y      (.getAffineY (.getW key))
+          coord? (fn [^BigInteger c] (and c (>= (.signum c) 0) (neg? (.compareTo c p))))]
+
+      (if-not (and (= (.getCurve     spec) (.getCurve     params))
+                   (= (.getGenerator spec) (.getGenerator params))
+                   (= (.getOrder     spec) (.getOrder     params))
+                   (= (.getCofactor  spec) (.getCofactor  params))
+                   (coord? x) (coord? y))
+        (truss/ex-info! "Unexpected EC public key parameters or point" {:key-algo (keypair-algo key)})
+        (let [plen (alength prefix)
+              out  (byte-array (+ plen 1 n n))
+              put  (fn [^BigInteger c off] ; Right-aligned big-endian, `c` fits since < p
+                     (let [ba (.toByteArray c), len (min n (alength ba))]
+                       (System/arraycopy ba (- (alength ba) len) out (- (+ (long off) n) len) len)))]
+          (System/arraycopy prefix 0 out 0 plen)
+          (aset out plen (byte 4))
+          (put x (+ plen 1))
+          (put y (+ plen 1 n))
+          out)))))
+
+(comment (ec-pub-spki (:key-pub (keypair-create* :ec-secp521r1))))
+
 ;;;;
 
 (let [tl:kf-rsa (enc/threadlocal (java.security.KeyFactory/getInstance "RSA"))
@@ -1159,10 +1203,19 @@
 
 ;;;; Asymmetric ciphers using 1 keypair
 
-(let [params (fn [mgf1-spec] (javax.crypto.spec.OAEPParameterSpec. "SHA-256" "MGF1" mgf1-spec javax.crypto.spec.PSource$PSpecified/DEFAULT))]
+(let [params (fn [mgf1-spec psrc] (javax.crypto.spec.OAEPParameterSpec. "SHA-256" "MGF1" mgf1-spec psrc))]
   ;; Explicit params for `:rsa-oaep-sha-256-mgf1` since provider defaults differ
-  (def ^:private ^java.security.spec.AlgorithmParameterSpec rsa-oaep-params    (params java.security.spec.MGF1ParameterSpec/SHA1))    ; As SunJCE default
-  (def ^:private ^java.security.spec.AlgorithmParameterSpec rsa-oaep-params-bc (params java.security.spec.MGF1ParameterSpec/SHA256))) ; As Bouncy Castle default, legacy reads only
+  (def ^:private ^java.security.spec.AlgorithmParameterSpec rsa-oaep-params    (params java.security.spec.MGF1ParameterSpec/SHA1   javax.crypto.spec.PSource$PSpecified/DEFAULT)) ; As SunJCE default
+  (def ^:private ^java.security.spec.AlgorithmParameterSpec rsa-oaep-params-bc (params java.security.spec.MGF1ParameterSpec/SHA256 javax.crypto.spec.PSource$PSpecified/DEFAULT)) ; As Bouncy Castle default, legacy reads only
+  (defn- rsa-oaep-params-labelled ^java.security.spec.AlgorithmParameterSpec [ba-label]
+    (params java.security.spec.MGF1ParameterSpec/SHA1 (javax.crypto.spec.PSource$PSpecified. ba-label))))
+
+(def ^:private role-labels
+  "{<role> <label>} for newer wrap roles, used as RSA-OAEP label, ECIES AAD,
+  and ML-KEM UKM. Older roles have no label here (RSA and X25519 wire unchanged)."
+  {:signed-receiver "Tempel signed-with-keypairs v1 receiver"
+   :signed-sender    "Tempel signed-with-keypairs v1 sender"
+   :signed-backup    "Tempel signed-with-keypairs v1 backup"})
 
 (let [tl:cipher-rsa-oaep-sha-256-mgf1 (enc/threadlocal (javax.crypto.Cipher/getInstance "RSA/ECB/OAEPWithSHA-256AndMGF1Padding"))]
 
@@ -1188,26 +1241,26 @@
       (hmac :sha-256 ba-prk ba-label ba-eph-pub (byte-array [1])))) ; Expand, 1 block
 
   (defn- encrypt-ecies-x25519
-    "ECIES with fresh ephemeral X25519 key, HKDF-SHA-256, AES-256-GCM.
-    Returns `[eph-pub][ecnt]` byte[]."
-    ^bytes [key-pub ba-content]
+    "ECIES with fresh ephemeral X25519 key, HKDF-SHA-256, AES-256-GCM
+    (with optional role label as AAD). Returns `[eph-pub][ecnt]` byte[]."
+    ^bytes [key-pub ba-content ?ba-label]
     (let [kp-eph     (keypair-create :x25519)
           ba-eph-pub (.getEncoded (.getPublic kp-eph))
           ba-kek     (ecies-x25519-kek (key-shared-create :xdh :x25519 kp-eph key-pub) ba-eph-pub)
-          ba-ecnt    (sck-encrypt sck ba-iv ba-kek ba-content nil)]
+          ba-ecnt    (sck-encrypt sck ba-iv ba-kek ba-content ?ba-label)]
 
       (bytes/with-out [out] [16 ba-eph-pub ba-ecnt]
         (bytes/write-dynamic-ba out ba-eph-pub)
         (bytes/write-dynamic-ba out ba-ecnt))))
 
   (defn- decrypt-ecies-x25519
-    ^bytes [key-prv ba-encrypted-content]
+    ^bytes [key-prv ba-encrypted-content ?ba-label]
     (bytes/with-in [in bais] ba-encrypted-content
       (let [ba-eph-pub (df/read-dynamic-ba in)
             ba-ecnt    (df/read-dynamic-ba in)
             _          (when (pos? (.available bais)) (truss/ex-info! "Unexpected trailing data" {}))
             ba-kek     (ecies-x25519-kek (key-shared-create :xdh :x25519 key-prv ba-eph-pub) ba-eph-pub)]
-        (sck-decrypt sck ba-iv ba-kek ba-ecnt nil)))))
+        (sck-decrypt sck ba-iv ba-kek ba-ecnt ?ba-label)))))
 
 ;; Tempel receiver wrapper using the RFC 9936 key derivation and wrap:
 ;; [ML-KEM-<n> or hybrid encapsulation][AES-256-KW (RFC 3394) of 32-byte key0 (40 bytes)]
@@ -1279,9 +1332,11 @@
         (for [key-algo [:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519]
               :let [ukm (str "Tempel " (.toUpperCase (name key-algo) java.util.Locale/ROOT) " v1")]] ; E.g. "Tempel ML-KEM-768 v1"
           [key-algo
-           {:message    (der-info ukm)
-            :backup-key (der-info (str ukm " backup-key"))
-            :keychain   (der-info (str ukm " keychain"))}]))
+           (merge
+             {:message    (der-info ukm)
+              :backup-key (der-info (str ukm " backup-key"))
+              :keychain   (der-info (str ukm " keychain"))}
+             (enc/map-vals der-info role-labels))]))
 
       role-info
       (fn [key-algo role]
@@ -1371,17 +1426,19 @@
   only to encrypt a random key for a symmetric cipher.
   ML-KEM (incl. hybrid) only wraps 32-byte keys.
 
-  `role` binds an ML-KEM wrap to its use, chosen by the use site (never from
-  opts): #{:message :backup-key :keychain}."
+  `role` binds the wrap to its use, chosen by the use site (never from opts):
+  #{:message :backup-key :keychain} (ML-KEM only), or `role-labels` (all ciphers)."
   (^bytes [asym-cipher-algo key-algo key-pub ba-content] (encrypt-asymmetric asym-cipher-algo key-algo key-pub ba-content nil))
   (^bytes [asym-cipher-algo key-algo key-pub ba-content role]
-   (let [key-pub  (as-key-pub key-algo [:asymmetric? :asym-cipher-algo] key-pub)
-         key-algo (asym-cipher-key! asym-cipher-algo key-pub)]
+   (let [key-pub   (as-key-pub key-algo [:asymmetric? :asym-cipher-algo] key-pub)
+         ?ba-label (some-> (get role-labels role) as-ba)
+         key-algo  (asym-cipher-key! asym-cipher-algo key-pub)]
      (case asym-cipher-algo
-       :ecies-x25519-v1 (encrypt-ecies-x25519 key-pub ba-content)
+       :ecies-x25519-v1 (encrypt-ecies-x25519 key-pub ba-content ?ba-label)
        (:ml-kem-768-aes-kw-v1 :ml-kem-1024-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1) (encrypt-ml-kem key-algo role key-pub ba-content)
        (let [cipher (as-asymmetric-cipher asym-cipher-algo)]
-         (.init    cipher javax.crypto.Cipher/ENCRYPT_MODE key-pub rsa-oaep-params (srng))
+         (.init    cipher javax.crypto.Cipher/ENCRYPT_MODE key-pub
+           (if ?ba-label (rsa-oaep-params-labelled ?ba-label) rsa-oaep-params) (srng))
          (.doFinal cipher ba-content))))))
 
 (defn decrypt-asymmetric
@@ -1389,19 +1446,22 @@
   Needs the `role` used to encrypt, see `encrypt-asymmetric`."
   (^bytes [asym-cipher-algo key-algo key-prv ba-encrypted-content] (decrypt-asymmetric asym-cipher-algo key-algo key-prv ba-encrypted-content nil))
   (^bytes [asym-cipher-algo key-algo key-prv ba-encrypted-content role]
-   (let [key-prv  (as-key-prv key-algo [:asymmetric? :asym-cipher-algo] key-prv)
-         key-algo (asym-cipher-key! asym-cipher-algo key-prv)]
+   (let [key-prv   (as-key-prv key-algo [:asymmetric? :asym-cipher-algo] key-prv)
+         ?ba-label (some-> (get role-labels role) as-ba)
+         key-algo  (asym-cipher-key! asym-cipher-algo key-prv)]
      (case asym-cipher-algo
-       :ecies-x25519-v1 (decrypt-ecies-x25519 key-prv ba-encrypted-content)
+       :ecies-x25519-v1 (decrypt-ecies-x25519 key-prv ba-encrypted-content ?ba-label)
        (:ml-kem-768-aes-kw-v1 :ml-kem-1024-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1) (decrypt-ml-kem key-algo role key-prv ba-encrypted-content)
        (let [cipher  (as-asymmetric-cipher asym-cipher-algo)
              decrypt (fn [^java.security.spec.AlgorithmParameterSpec params]
                        (.init    cipher javax.crypto.Cipher/DECRYPT_MODE key-prv params)
                        (.doFinal cipher ba-encrypted-content))]
-         (try
-           (decrypt rsa-oaep-params)
-           (catch javax.crypto.BadPaddingException e
-             (try (decrypt rsa-oaep-params-bc) (catch javax.crypto.BadPaddingException _ (throw e))))))))))
+         (if ?ba-label
+           (decrypt (rsa-oaep-params-labelled ?ba-label)) ; No legacy fallback
+           (try
+             (decrypt rsa-oaep-params)
+             (catch javax.crypto.BadPaddingException e
+               (try (decrypt rsa-oaep-params-bc) (catch javax.crypto.BadPaddingException _ (throw e)))))))))))
 
 ;;;; Asymmetric ciphers using 2 keypairs
 ;; Note that >2 party key-agreement is possible, but impractical since it
@@ -1586,7 +1646,8 @@
     (str "Missing HMAC: required for encrypted keychains, CBC data, and with `:require-hmac? true`. "
       "To recover trusted legacy data, decrypt with `:ignore-hmac? true`, then re-encrypt."))
   (def error-msgs-missing-ehmac-strict
-    {:ml-kem "Missing HMAC: always required for data with ML-KEM keys, so the data is corrupt or was modified."}))
+    {:ml-kem     "Missing HMAC: always required for data with ML-KEM keys, so the data is corrupt or was modified."
+     :signed     "Missing HMAC: always required for signed encryption, so the data is corrupt or was modified."}))
 
 (defn ehmac-required?
   "Returns true iff data encrypted with `sym-cipher-algo` needs an embedded HMAC

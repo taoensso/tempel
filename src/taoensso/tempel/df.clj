@@ -64,7 +64,9 @@
              6 :encrypted-keychain-v1
              7 :keychain-prv-v1
              8 :keychain-pub-v1
-             9 :signed-v1})
+             9 :signed-v1
+             ;; 10 Unpublished v1.3 development format, don't reuse
+             11 :encrypted-signed-with-keypairs-v1})
 
           (+entries :pbkdf-algo
             {0 nil
@@ -274,8 +276,8 @@
     ;;   ciphertext: ML-KEM-768 ciphertext (1088 bytes) || ephemeral X25519 public key (32 bytes)
     ;;   secret:     SHA3-256(ML-KEM secret || X25519 secret || ephemeral X25519 public key
     ;;                        || receiver's X25519 public key || 0x5c2e2f2f5e5c)
-    ;; With an ML-KEM primary key, any backup copy needs ML-KEM at least as strong,
-    ;; and hybrid if the primary is. ML-KEM profile: HMAC, hash-algo sha-256 or
+    ;; With an ML-KEM primary key, any backup or sender copy needs ML-KEM at least as
+    ;; strong, and hybrid if the primary is. ML-KEM profile: HMAC, hash-algo sha-256 or
     ;; sha-512, sym-cipher-algo aes-gcm-256 or chacha20-poly1305.
     :encrypted-with-1-keypair-<type>-v1 ; <type> ∈ #{hybrid simple}
     [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [1 key-algo] [$ ?key-id]
@@ -291,6 +293,40 @@
     [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [1 key-algo] [$ ?key-id] [$ba-cnt]
      :main [1 hash-algo] [1 sig-algo] [$ ba-sig]
      :end  [1 resv]]
+
+    ;; As `:encrypted-with-1-keypair-hybrid-v1`, with receiver's key, and:
+    ;;   - Always has HMAC
+    ;;   - Local flag 5 `:has-sender-copy`, iff sender copy (`sc-`) fields present
+    ;;   - Random key0 wrapped for receiver (ekey0) and sender (sc-ekey0), post-AKM key1
+    ;;     for backup (ekey1b, `:encrypted-with-1-keypair-<type>-v1`). Wraps bound to role
+    ;;     labels (RSA-OAEP label, ECIES AES-GCM AAD, ML-KEM UKM):
+    ;;     ekey0    "Tempel signed-with-keypairs v1 receiver"
+    ;;     sc-ekey0 "Tempel signed-with-keypairs v1 sender"
+    ;;     ekey1b   "Tempel signed-with-keypairs v1 backup"
+    ;;   - ML-KEM receiver or sender copy: ML-KEM profile. ML-KEM receiver:
+    ;;     sender copy and backup also ML-KEM, at least as strong (hybrid for hybrid).
+    ;;   - Sender's signature over transcript of 4-byte big-endian length-prefixed fields:
+    ;;     "Tempel signed-with-keypairs v1", sig-algo name (e.g. "ed25519"),
+    ;;     sender's, receiver's, and sender copy's (else empty) key fingerprint,
+    ;;     ?sender-key-id as in ecnt (else empty), key1 commitment (32-byte
+    ;;     HMAC-SHA-256 keyed with post-AKM key1 over "Tempel signed-with-keypairs v1 key1",
+    ;;     recomputed by readers, never stored), header (all bytes before ba-ecnt's
+    ;;     length prefix), ba-cnt.
+    ;;     ML-DSA-<n> prepends the UTF-8 bytes "Tempel ML-DSA-<n> v1" before signing.
+    ;;   - Key fingerprint (fp): 64-byte SHA-512 of DER SubjectPublicKeyInfo. EC keys
+    ;;     always use RFC 5480 named curve SPKI with uncompressed point
+    ;;     (0x04 || X || Y, each coordinate fixed-width big-endian). `:ml-kem-768-x25519`
+    ;;     instead uses UTF-8 "Tempel ML-KEM-768-X25519 v1" || public key-cnt (unlike SPKI,
+    ;;     can't begin with 0x30). Readers check fps against their own or trusted keys.
+    :encrypted-signed-with-keypairs-v1
+    [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [1 key-algo] [$ ?receiver-key-id]
+     :main
+     [1 hash-algo] [1 sym-cipher-algo] [1 asym-cipher-algo] [$ ba-iv] [$ ba-ekey0]
+     ?[1 sc-key-algo] ?[$ sc-ba-ekey0] [$ ?ba-ekey1b] [$ ba-ecnt]
+     :end  [1 resv] [$ ba-ehmac] [1 resv]
+     :ecnt
+     [1 sig-algo] [1 sender-key-algo] [$ ?sender-key-id] [$ ba-receiver-fp]
+     [$ ?ba-sc-fp] [$ ba-sig] [$ ba-cnt] [1 resv]]
 
     :encrypted-keychain-v1
     [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [$ ba-kc-pub] [$ ?key-id] [1 resv]
