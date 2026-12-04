@@ -32,9 +32,11 @@
 
   Data with ML-KEM `?primary-key-algo` needs an ML-KEM backup key at least as
   strong, and hybrid if the primary is (no downgrade), see `impl/ml-kem-backup?`.
-  Uses the highest-priority such key from a backup `KeyChain`."
-  ([ba-key1 encrypt-opts                  ] (get-backup-key-for-encryption ba-key1 encrypt-opts nil))
-  ([ba-key1 encrypt-opts ?primary-key-algo]
+  Uses the highest-priority such key from a backup `KeyChain`.
+  `role` is chosen by the use site, see `impl/encrypt-asymmetric`."
+  ([ba-key1 encrypt-opts                       ] (get-backup-key-for-encryption ba-key1 encrypt-opts nil              :backup-key))
+  ([ba-key1 encrypt-opts ?primary-key-algo     ] (get-backup-key-for-encryption ba-key1 encrypt-opts ?primary-key-algo :backup-key))
+  ([ba-key1 encrypt-opts ?primary-key-algo role]
    (let [{:keys [backup-key backup-opts]} encrypt-opts
          ml-kem-primary (when (impl/ml-kem? ?primary-key-algo) ?primary-key-algo)
          backup-ok?     #(impl/ml-kem-backup? ml-kem-primary %)]
@@ -63,7 +65,7 @@
              {:primary-key-algo ml-kem-primary, :backup-key-algo (get @ckey-pub :key-algo)}))
 
          (try
-           (#'core/encrypt-1kp :backup-key (have enc/bytes? ba-key1) ckey-pub backup-opts)
+           (#'core/encrypt-1kp role (have enc/bytes? ba-key1) ckey-pub backup-opts)
            (catch Throwable t (fail! t))))))))
 
 (defn get-backup-key-for-decryption
@@ -73,7 +75,8 @@
   Backup key must be in call opts (global is ignored), and can't be
   combined with a primary key. Otherwise a backup key in effect could
   bypass primary key checks (logins, etc.)."
-  [?ba-ekey1b call-opts decrypt-opts primary-keys]
+  ([?ba-ekey1b call-opts decrypt-opts primary-keys] (get-backup-key-for-decryption ?ba-ekey1b call-opts decrypt-opts primary-keys :backup-key))
+  ([?ba-ekey1b call-opts decrypt-opts primary-keys role]
   (let [backup-key (get call-opts :backup-key)
         primary?   (some some? primary-keys)]
     (enc/cond
@@ -100,7 +103,7 @@
                 :backup-key nil :backup-opts nil
                 :return :ba-content))]
         (try
-          (#'core/decrypt-1kp :backup-key ?ba-ekey1b backup-key backup-opts)
+          (#'core/decrypt-1kp role ?ba-ekey1b backup-key backup-opts)
           (catch Throwable t
             (let [{:keys [missing-hmac? ml-kem?]} (ex-data t)]
               (enc/cond
@@ -116,7 +119,7 @@
                   (str "Missing HMAC in embedded backup key copy (legacy CBC data). "
                     "Decrypt with the primary key/password and re-encrypt, or for trusted "
                     "offline recovery use `:backup-opts {:ignore-hmac? true}`.")
-                  {} t)))))))))
+                  {} t))))))))))
 
 ;;;; ChainKey
 
@@ -896,6 +899,52 @@
                          :key-algo key-algo, :key-type :pub})))
 
      [(-chainkey :pub key-algo [:asymmetric? :sig-algo] nil x-pub)])))
+
+(comment :see-tests)
+
+(defn get-ckeys
+  "Returns [<ckey> ...] of `key-type` ∈ #{:prv :pub} meeting `needs`, sorted
+  by priority. `idx` is a key-algo (e.g. `:ml-kem-768`) or `KeyChain` index
+  capability (e.g. `:sig`). `?key-id` is an untrusted hint. Throws if none."
+  [x key-type idx needs ?key-id]
+  (let [key-at    (case key-type :prv :key-prv :pub :key-pub)
+        ?key-algo (impl/key-algo? idx)]
+    (if (keychain? x)
+      (or
+        (not-empty
+          (filterv
+            (fn [ck]
+              (when ck
+                (let [algo (.-key-algo ^ChainKey ck)]
+                  (and (impl/key-algo? algo needs) (or (nil? ?key-algo) (= algo ?key-algo))))))
+            (if ?key-id
+              [(get-in @x [?key-id key-at])]
+              (keychain-ckeys x [idx key-at]))))
+        (missing-ckey! {:key-type key-type, :key-algo idx, :key-id ?key-id}))
+      [(-chainkey key-type ?key-algo needs nil x)])))
+
+(defn paired-ckey-pub
+  "Returns ?public `ChainKey` from the same `KeyChain` entry or `KeyPair` as
+  given private one. Public keys are never derived (private keys may be
+  non-exportable)."
+  [x ck-prv needs]
+  (if (keychain? x)
+    (get-in @x [(.-?key-id ^ChainKey ck-prv) :key-pub])
+    (when (if (map? x) (get x :key-pub) (and (instance? java.security.KeyPair x) (.getPublic ^java.security.KeyPair x)))
+      (-chainkey :pub (.-key-algo ^ChainKey ck-prv) needs nil x))))
+
+(defn get-ckey-pairs
+  "Like `get-ckeys` for private keys, but returns [[<ckey-prv> <ckey-pub>] ...]
+  with `paired-ckey-pub`. Skips entries without one, and throws if none remain."
+  [x idx needs ?key-id]
+  (let [ckeys-prv (get-ckeys x :prv idx needs ?key-id)]
+    (or
+      (not-empty
+        (into []
+          (keep (fn [ck-prv] (when-let [ck-pub (paired-ckey-pub x ck-prv needs)] [ck-prv ck-pub])))
+          ckeys-prv))
+      (truss/ex-info! "Private key needs its public key in the same `KeyChain` entry or `KeyPair`"
+        {:key-algo (.-key-algo ^ChainKey (first ckeys-prv)), :key-ids (mapv #(.-?key-id ^ChainKey %) ckeys-prv)}))))
 
 (comment :see-tests)
 

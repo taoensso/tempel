@@ -12,7 +12,15 @@
       (str cipher-algo " decryption failed"))
     (assert (java.util.Arrays/equals content
               ^bytes (tempel/signed (tempel/sign content signer) signer {:return :ba-content}))
-      (str sig-algo " verification failed"))))
+      (str sig-algo " verification failed"))
+    (let [sender-read (tempel/keypair-create cipher-algo) ; PQ signing keys can't encrypt
+          ba-enc (tempel/encrypt-signed-with-2-keypairs content {:from signer, :to receiver, :sender-read-key sender-read})]
+      (assert (java.util.Arrays/equals content
+                ^bytes (tempel/decrypt-signed-with-2-keypairs ba-enc {:as-receiver receiver, :from signer}))
+        (str cipher-algo "+" sig-algo " signed receiver failed"))
+      (assert (java.util.Arrays/equals content
+                ^bytes (tempel/decrypt-signed-with-2-keypairs ba-enc {:as-sender signer, :sender-read-key sender-read, :to receiver}))
+        (str cipher-algo "+" sig-algo " signed sender failed")))))
 
 (defn- pq? [] ; Expected, independent of Tempel's own check
   (let [v (Runtime/version), u (.update v)]

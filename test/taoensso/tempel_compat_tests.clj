@@ -3,6 +3,7 @@
    [clojure.edn     :as edn]
    [clojure.java.io :as io]
    [clojure.test    :refer [deftest is]]
+   [taoensso.truss  :refer [throws?]]
    [taoensso.encore.bytes :as bytes]
    [taoensso.tempel.df    :as df]
    [taoensso.tempel.impl  :as impl]
@@ -59,6 +60,30 @@
       [(is (= {:cnt "PQ signature interop" :aad "Tempel fixture"} (verify {:ba-akm akm})))
        (is (nil? (verify {}))                                     "Missing AKM")
        (is (nil? (verify {:ba-akm akm, :ba-content (.getBytes "Other" "UTF-8")})) "Other content")])))
+
+(deftest read-independent-signed-with-2-keypairs-envelope
+  ;; Node.js built-in crypto, see `fixtures/signed-with-2-keypairs.mjs`
+  (doseq [[file kem sig pq?] [["signed-with-2-keypairs.edn"         :x25519      :ed25519   false]
+                              ["signed-with-2-keypairs-pq.edn"      :ml-kem-768  :ml-dsa-65 true]
+                              ["signed-with-2-keypairs-pq-1024.edn" :ml-kem-1024 :ml-dsa-87 true]]
+          :when (or (not pq?) (pq-jvm?))]
+    (let [field (fixture-bytes file)
+          kc    (fn [key-id algo prv pub]
+                  (tempel/keychain-add-asymmetric-keypair (tempel/keychain {:empty? true})
+                    (cond-> {:key-algo algo} prv (assoc :key-prv (field prv)) pub (assoc :key-pub (field pub)))
+                    {:key-id key-id}))
+          bob   (kc "bob-1"   kem :receiver-private    :receiver-public)
+          read  (kc "read-1"  kem :sender-read-private :sender-read-public)
+          alice (kc "alice-1" sig nil                  :sender-public)
+          dec   (fn [k opts] (tempel/decrypt-signed-with-2-keypairs (field k)
+                               (merge {:ba-akm (.getBytes "Tempel fixture AKM" "UTF-8"), :return :_test} opts)))
+          ok    {:cnt "Signed for Bob" :aad "Tempel fixture AAD"}]
+      [(doseq [opts [{:as-receiver bob, :from alice}
+                     {:as-sender alice, :sender-read-key read, :to bob}
+                     {:backup-key (kc "backup-1" kem :backup-private nil), :from alice, :to bob}]]
+         (is (= ok (dec :encrypted opts)) file)
+         (is (throws? :ex-info "Failed to verify" (dec :encrypted-other-akm opts)) "Signed for other AKM"))
+       (is (throws? :ex-info "Failed to verify" (dec :encrypted {:as-receiver bob, :from (tempel/keypair-create sig)})) "Other sender")])))
 
 (deftest sha-256-ecdsa-ids
   (let [write #(bytes/with-out [out] 1 (df/write-kid out :sig-algo %))

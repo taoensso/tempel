@@ -1181,6 +1181,178 @@
      (is (= (tempel/signed                     (b64 (:sig-rsa     fx)) kc-a      opts) exp) "Signature: RSA")
      (is (= (tempel/signed                     (b64 (:sig-ed25519 fx)) kc-b      opts) exp) "Signature: Ed25519")]))
 
+(deftest _signed-with-2-keypairs
+  (let [kc    #(keys/keychain {:only? true, :asymmetric-keypairs %})
+        pub   #(tempel/keychain-thaw-public (tempel/keychain-freeze-public %))
+        fp    #(impl/hash-ba-concat :sha-512 (.getEncoded ^java.security.PublicKey (:key-pub @(get-in @% ["1" :key-pub]))))
+        enc   (fn [from to & [opts]] (tempel/encrypt-signed-with-2-keypairs ba-cnt (merge {:from from, :to to, :ba-aad ba-aad, :ba-akm ba-akm} opts)))
+        dec   (fn [ba opts] (tempel/decrypt-signed-with-2-keypairs ba (merge {:ba-akm ba-akm, :return :_test} opts)))
+        ok    {:cnt "cnt", :aad "aad"}
+        forge ; Envelope with sender's genuine signature over transcript args altered by `f`:
+        ;; [sig-algo signer receiver sender-copy sender-key-id key1 header cnt]
+        (fn [f & enc-args]
+          (let [transcript @#'tempel/signed-transcript]
+            (with-redefs-fn {#'tempel/signed-transcript (fn [& args] (apply transcript (f (vec args))))}
+              #(apply enc enc-args))))]
+
+    (doseq [algos [[:rsa-1024] [:x25519 :ed25519]]]
+      (let [[alice bob carol] (repeatedly 3 #(kc algos))
+            ba-enc   (enc alice (pub bob))
+            as-bob   (fn [ba & [opts]] (dec ba (merge {:as-receiver bob, :from (pub alice)} opts)))
+            as-alice (fn [ba & [opts]] (dec ba (merge {:as-sender alice} opts)))]
+
+        [(is (= ok (as-bob   ba-enc)))
+         (is (= ok (as-alice ba-enc)) "Sender's copy")
+         (is (= ok (as-alice ba-enc {:to (pub bob)})) "Sender's copy, expected receiver")
+         (is (ba= ba-aad (as-bob ba-enc {:return :ba-aad})) "Verified AAD")
+         (is (= (pd ba-enc) {:kind :encrypted-signed-with-2-keypairs, :version 1, :key-algo (first algos),
+                             :receiver-key-id "1", :has-hmac? true, :sender-readable? true, :aad "aad"})
+           "No public sender key id")
+
+         (is (throws? :ex-info "Failed to verify"  (as-bob   ba-enc {:from (pub carol)})) "Wrong sender")
+         (is (throws? :ex-info "Failed to verify"  (as-alice ba-enc {:to   (pub carol)})) "Wrong receiver, as sender")
+         (is (throws? :ex-info "Failed to decrypt" (dec ba-enc {:as-receiver carol, :from (pub alice)})) "Wrong receiver")
+         (is (throws? :ex-info "Failed to decrypt" (dec ba-enc {:as-sender    carol})) "Wrong sender, as sender")
+         (is (throws? :ex-info "Failed to decrypt" (as-bob   ba-enc {:ba-akm nil})) "Missing AKM")
+         (is (throws? :ex-info "Failed to decrypt" (as-alice ba-enc {:ba-akm nil})) "Missing AKM, as sender")
+
+         (testing "Signature binds receiver, sender's copy, sender key id, and envelope" ; AKM: see compat tests
+           (let [backup (kc algos)
+                 id     (as-ba (:key-id @(keys/get-ckeys-sig alice)))]
+             (doseq [[i f opts] [[2 (constantly (fp carol))]
+                                 [3 (constantly (fp carol))]
+                                 [4 (constantly (as-ba "x"))]                  ; Changed sender key id
+                                 [4 (constantly id) {:embed-key-ids? false}]   ; Stripped sender key id
+                                 [6 #(bytes/ba-join % (byte-array 1))]]]
+               (let [ba (forge #(update % i f) alice (pub bob) (assoc opts :backup-key (pub backup)))]
+                 (is (throws? :ex-info "Failed to verify" (as-bob   ba)) (str i))
+                 (is (throws? :ex-info "Failed to verify" (as-alice ba)) (str i))
+                 (is (throws? :ex-info "Failed to verify" (dec ba {:backup-key backup, :from (pub alice), :to (pub bob), :ba-akm nil})) (str i))))))]))
+
+    (let [[alice bob carol] (repeatedly 3 #(kc [:rsa-1024]))
+          ba-enc (enc alice (pub bob))]
+
+      [(testing "Strict envelope type and roles"
+         [(is (throws? :ex-info "Unexpected Tempel identifier" (dec (tempel/encrypt-with-1-keypair ba-cnt (pub bob)) {:as-receiver bob, :from (pub alice)})) "Unsigned")
+          (is (throws? :ex-info "Unexpected Tempel identifier" (tempel/decrypt-with-1-keypair ba-enc bob)))
+          (is (throws? :ex-info "Missing HMAC: always required for signed" (dec (strip-ehmac ba-enc) {:as-receiver bob, :from (pub alice)})))
+          (is (throws? :ex-info "trailing data" (dec (bytes/ba-join ba-enc (byte-array 1)) {:as-receiver bob, :from (pub alice)})))
+          (doseq [opts [{} {:as-receiver bob} {:as-sender alice, :from (pub alice)} {:backup-key bob, :from (pub alice)}
+                        {:as-receiver bob, :from (pub alice), :to (pub bob)}
+                        {:as-receiver bob, :from (pub alice), :sender-read-key alice}
+                        {:as-receiver bob, :from (pub alice), :as-sender alice}]]
+            (is (throws? :ex-info "exactly one of" (dec ba-enc opts)) (str (vec (keys opts)))))
+          (is (throws? :ex-info "Must provide" (tempel/encrypt-signed-with-2-keypairs ba-cnt {:from alice})))])
+
+       (testing "Sender's copy"
+         (let [[ed x] (map impl/keypair-create [:ed25519 :x25519])
+               ba-no  (enc alice (pub bob) {:sender-readable? false})
+               other  (kc [:rsa-1024])]
+           [(is (= ok (dec ba-no {:as-receiver bob, :from (pub alice)})))
+            (is (nil? (:sender-readable? (pd ba-no))))
+            (is (throws? :ex-info "isn't sender-readable" (dec ba-no {:as-sender alice})))
+            (is (throws? :ex-info "contradicts" (enc alice (pub bob) {:sender-readable? false, :sender-read-key (pub alice)})))
+            (is (throws? :ex-info "must be true or false" (enc alice (pub bob) {:sender-readable? nil})))
+            (is (throws? :ex-info "Sender-readable output needs" (enc ed (pub bob))) "Never omitted implicitly")
+            (is (= ok (dec (enc ed (pub bob) {:sender-read-key (.getPublic ^java.security.KeyPair x)}) {:as-sender ed, :sender-read-key x})) "Direct keys")
+            (let [ba (enc alice (pub bob) {:sender-read-key (pub other)})]
+              [(is (= ok (dec ba {:as-sender alice, :sender-read-key other})) "Separate `KeyChain`")
+               (is (throws? :ex-info "Failed to decrypt" (dec ba {:as-sender alice})))])
+            (let [from (keys/keychain-add-asymmetric-keypair (kc [:ed25519]) {:key-algo :x25519, :key-pub (.getPublic ^java.security.KeyPair x)})]
+              (is (= ok (dec (enc from (pub bob)) {:as-sender from, :sender-read-key x})) "Public key in `:from`, private elsewhere"))
+            (testing "Invalid overrides never fall back"
+              [(is (throws? :ex-info "Sender-readable output needs" (enc alice (pub bob) {:sender-read-key false})))
+               (is (throws? (dec ba-enc {:as-sender alice, :sender-read-key false})))
+               (is (throws? (dec ba-enc {:as-sender alice, :to false})))])]))
+
+       (testing "Keys"
+         (let [kp (impl/keypair-create :rsa-1024)]
+           [(is (= ok (dec (enc kp kp) {:as-receiver kp, :from kp})) "`KeyPair`s")
+            (is (= ok (dec (enc kp kp) {:as-sender    kp})) "`KeyPair`s")
+            (is (= ok (dec (enc (get @alice "1") (pub bob)) {:as-receiver (get @bob "1"), :from (pub alice)})) "`KeyChain` entries")
+            (is (throws? :ex-info "needs its public key" (enc (.getPrivate kp) (pub bob))))
+            (is (throws? :ex-info "needs its public key" (dec (enc alice kp) {:as-receiver (.getPrivate kp), :from (pub alice)})))
+            (let [retire #(keys/keychain-remove (keys/keychain-add-asymmetric-keypair % :rsa-1024) "2")] ; Private-only top entry
+              [(is (= ok (dec (enc alice (pub bob) {:embed-key-ids? false}) {:as-receiver (retire bob), :from (pub alice)})) "Retired entries skipped by readers")
+               (is (throws? :ex-info "Signing key `2` needs its public key" (enc (retire alice) (pub bob))) "Never signs with a lower-priority key")])
+            (let [rotate #(keys/keychain-add-asymmetric-keypair % :rsa-1024)
+                  ba-enc (enc alice (pub bob) {:embed-key-ids? false})]
+              [(is (= ok (dec ba-enc {:as-receiver (rotate bob), :from (pub (rotate alice))})) "Rotated keys, no key ids")
+               (is (= ok (dec ba-enc {:as-sender    (rotate alice), :to (pub (rotate bob))})) "Rotated keys, as sender")
+               (is (= (pd ba-enc) {:kind :encrypted-signed-with-2-keypairs, :version 1, :key-algo :rsa-1024,
+                                   :has-hmac? true, :sender-readable? true, :aad "aad"}))])]))
+
+       (testing "Backup key"
+         (let [backup  (kc [:rsa-1024])
+               ba-enc  (enc alice (pub bob) {:backup-key (pub backup)})
+               recover #(dec ba-enc (merge {:backup-key backup, :from (pub alice), :to (pub bob), :ba-akm nil} %))]
+           [(is (= ok (recover {})) "Without per-call AKM")
+            (is (throws? :ex-info "Failed to verify" (recover {:from (pub carol)})) "Wrong sender")
+            (is (throws? :ex-info "Failed to verify" (recover {:to   (pub carol)})) "Wrong receiver")
+            (binding [tempel/*config* (assoc tempel/*config* :backup-key (pub backup))]
+              [(is (:has-backup-key? (pd (enc alice (pub bob)))) "Global backup key")
+               (is (= ok (dec ba-enc {:as-receiver bob, :from (pub alice)})) "Ignored when decrypting")
+               (is (= ok (dec ba-enc {:as-sender alice}))                    "Ignored when decrypting")])]))
+
+       (testing "EC sender identity is independent of SPKI encoding"
+         (let [kp  (impl/keypair-create :ec-secp256r1)
+               std ^java.security.interfaces.ECPublicKey (.getPublic kp)
+               ec-pub ; Same key as `std`, with given encoding and params
+               (fn [ba params]
+                 (reify java.security.interfaces.ECPublicKey
+                   (getAlgorithm [_] "EC")
+                   (getFormat    [_] "X.509")
+                   (getEncoded   [_] ba)
+                   (getW         [_] (.getW std))
+                   (getParams    [_] params)))
+
+               compressed ; Valid DER SPKI with compressed point, as some providers produce
+               (ec-pub
+                 (.parseHex (java.util.HexFormat/of)
+                   (format "3039301306072a8648ce3d020106082a8648ce3d030107032200%02x%064x"
+                     (if (.testBit (.getAffineY (.getW std)) 0) 3 2) (.getAffineX (.getW std))))
+                 (.getParams std))
+               enc-ec #(enc % (pub bob) {:sender-readable? false})] ; EC keys can't encrypt
+
+           [(is (= ok (dec (enc-ec kp) {:as-receiver bob, :from compressed})))
+            (is (= ok (dec (enc-ec (java.security.KeyPair. compressed (.getPrivate kp))) {:as-receiver bob, :from std})))
+            (is (throws? :ex-info "Unexpected EC public key"
+                  (let [p (.getParams std)]
+                    (enc-ec (java.security.KeyPair. (ec-pub (.getEncoded std) (java.security.spec.ECParameterSpec. (.getCurve p) (.getGenerator p) (.getOrder p) 2))
+                           (.getPrivate kp)))))
+              "Mismatched domain parameters")
+            (when-let [sun-ec (java.security.Security/getProvider "SunEC")]
+              (let [gen (java.security.KeyPairGenerator/getInstance "EC" sun-ec)]
+                (doseq [curve ["secp256r1" "secp384r1" "secp521r1"]]
+                  (.initialize gen (java.security.spec.ECGenParameterSpec. curve))
+                  (let [k (.getPublic (.generateKeyPair gen))]
+                    (is (ba= (impl/ec-pub-spki k) (.getEncoded k)) "Matches standard uncompressed encoding")))))]))])))
+
+(deftest _wrap-roles
+  (let [roles  [:message :signed-receiver :signed-sender :signed-backup] ; :message as all older roles for RSA and X25519
+        ba-key (impl/rand-ba 32)]
+
+    (testing "Wrap only unwraps with its role"
+      (doseq [key-algo [:rsa-1024 :x25519]
+              :let [kp   (impl/keypair-create key-algo)
+                    asym (:asym-cipher-algo (impl/key-algo-info key-algo))]
+              r1 roles, r2 roles]
+        (let [ba-wrapped (impl/encrypt-asymmetric asym key-algo (.getPublic kp) ba-key r1)
+              unwrap     #(impl/decrypt-asymmetric asym key-algo (.getPrivate kp) ba-wrapped r2)]
+          (if (= r1 r2)
+            (is (ba= ba-key (unwrap)))
+            (is (throws? (unwrap)) (str [key-algo r1 r2]))))))
+
+    (testing "Signed backup copy isn't ordinary data"
+      (doseq [key-algo [:rsa-1024 :x25519]]
+        (let [kc     #(keys/keychain {:only? true, :asymmetric-keypairs [%]})
+              backup (kc key-algo)
+              copy_  (volatile! nil)
+              f      keys/get-backup-key-for-encryption]
+          (with-redefs [keys/get-backup-key-for-encryption (fn [& args] (vreset! copy_ (apply f args)))]
+            (tempel/encrypt-signed-with-2-keypairs ba-cnt {:from (kc :rsa-1024), :to (kc :rsa-1024), :backup-key backup}))
+          (is (throws? :ex-info "Failed to decrypt" (tempel/decrypt-with-1-keypair @copy_ backup)) (str key-algo)))))))
+
 (deftest _with-min-runtime
   (let [ms 1]
     [(is (= :ok (tempel/with-min-runtime ms :ok)) "Non-literal duration")

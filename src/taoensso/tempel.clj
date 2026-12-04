@@ -243,10 +243,11 @@
 
       AES-256 is also available when a larger security margin is required.
 
-      Data encrypted for an ML-KEM receiver key needs a 256-bit AEAD cipher:
-      `:aes-gcm-256-v1` or `:chacha20-poly1305-v1`. Any other value is upgraded
-      to `:aes-gcm-256-v1`. An ML-KEM `:backup-key` on other data (e.g. password
-      or symmetric-key) applies this to its own key wrap only.
+      Data encrypted for an ML-KEM receiver key (or, in signed encryption,
+      sender's copy key) needs a 256-bit AEAD cipher: `:aes-gcm-256-v1` or
+      `:chacha20-poly1305-v1`. Any other value is upgraded to `:aes-gcm-256-v1`.
+      An ML-KEM `:backup-key` on other data (e.g. password or symmetric-key)
+      applies this to its own key wrap only.
 
     `:sig-algo` (relevant only when signing)
       ∈ #{*nil :sha-256-rsa :sha-512-rsa :sha-256-rsa-pss :sha-512-rsa-pss
@@ -353,10 +354,12 @@
           (decrypt-with-password ba-encrypted nil {:backup-key <key>})
           (keychain-decrypt      ba-encrypted     {:backup-key <key>})
 
-        Backup recovery does NOT authenticate the original sender or password
-        holder: anyone with the backup public key can create recoverable data.
-        Authenticate the stored envelope separately before recovery (e.g. with
-        a signature from a trusted key). Always authenticate backup public keys.
+        Anyone with the backup public key can create recoverable data.
+        For signed encryption, `decrypt-signed-with-2-keypairs` also verifies
+        the expected sender and receiver during recovery. For other
+        envelopes, authenticate the sender separately when needed. Recovery
+        cannot establish who knew the original password.
+        Always authenticate backup public keys.
 
       Key algorithm must support use as an asymmetric cipher.
       Suitable algorithms: `:rsa-<nbits>`, `:x25519`, `:ml-kem-768`, `:ml-kem-1024`,
@@ -419,12 +422,14 @@
     `:sender-key-id`   - ''
     `:has-hmac?`       - Does data have embedded HMAC?
     `:has-backup-key?` - Can data be decrypted with a secondary (backup) key?
+    `:sender-readable?` - Can data be decrypted by its sender? (signed encryption)
     `:key-algo`        - ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
     `:version`         - Integer version of data format (1, 2, etc.).
     `:kind`            - ∈ #{:encrypted-with-symmetric-key
                              :encrypted-with-password
                              :encrypted-with-1-keypair
                              :encrypted-with-2-keypairs
+                             :encrypted-signed-with-2-keypairs
                              :encrypted-keychain
                              :signed}
 
@@ -443,7 +448,7 @@
   (bytes/with-in [in] ba-tempel-output
     (let [_                 (df/read-head! in)
           env-kid           (df/read-kid   in :envelope)
-          flags             (df/read-flags in {:thaw/skip-unknown? true})
+          flags             (df/read-flags in {:thaw/skip-unknown? true, 5 :has-sender-copy}) ; Local flag, see below
           ;; [kind version] (re-find #"^(\w+)-v(\d+)$" (name env-kid))
           flag?             #(contains? flags %)
           has-hmac?         (flag? :has-hmac)
@@ -496,6 +501,19 @@
             :sender-key-id   ?send-key-id
             :has-hmac?       has-hmac?
             :has-backup-key? has-backup-key?))
+
+        :encrypted-signed-with-2-keypairs-v1
+        (let [?ba-aad      (df/read-dynamic-?ba     in)
+              key-algo     (df/read-kid             in :key-algo)
+              ?recp-key-id (df/read-dynamic-?str    in)]
+          (impl/key-algo! key-algo [:asym-cipher-algo])
+          (enc/assoc-when
+            {:kind :encrypted-signed-with-2-keypairs, :version 1, :key-algo key-algo}
+            :ba-aad           ?ba-aad
+            :receiver-key-id  ?recp-key-id
+            :has-hmac?        has-hmac?
+            :has-backup-key?  has-backup-key?
+            :sender-readable? (flag? :has-sender-copy)))
 
         :signed-v1
         (let [?ba-aad     (df/read-dynamic-?ba     in)
@@ -896,6 +914,7 @@
   Decryption uses receiver's asymmetric private key.
 
   Decrypt output byte[] with: `decrypt-with-1-keypair`.
+  To let the receiver verify who sent the message, use `encrypt-signed-with-2-keypairs`.
 
   Options:
     `:ba-aad` - See `help:aad`
@@ -1188,6 +1207,8 @@
   This is static key agreement: either participant can create messages, and
   compromise of either private key exposes past messages (no forward secrecy).
   Authenticate peer public keys and bind sender/receiver roles in AAD when needed.
+  For a message the receiver can verify was signed by its sender (including
+  with post-quantum keys), see `encrypt-signed-with-2-keypairs`.
 
   Options:
     `:ba-aad` - See `help:aad`
@@ -1381,7 +1402,8 @@
 
 (defn- signature-algos!
   "Throws unless `sig-algo` and `hash-algo` suit `key-algo`.
-  ML-DSA permits only the exact triple, so it can't mix with other algos."
+  ML-DSA permits only the exact triple, so it can't mix with other algos.
+  `hash-algo` is nil when signing without a prehash."
   [key-algo sig-algo hash-algo]
   (let [pq-key? (impl/ml-dsa? key-algo)
         pq-sig? (impl/ml-dsa? sig-algo)]
@@ -1548,3 +1570,477 @@
   (let [kc        (keychain)
         ba-signed (sign (as-ba "cnt") kc {:ba-aad (as-ba "aad")})]
     (signed ba-signed kc {:return :map #_:_test})))
+
+;;;; Signed encryption API
+
+(let [ba-hybrid-label (bytes/str->utf8-ba "Tempel ML-KEM-768-X25519 v1")]
+  (defn- key-fp
+    "Returns SHA-512 byte[] of canonical DER SubjectPublicKeyInfo (hybrid KEMs:
+    label and canonical public key), identifying given public `ChainKey`."
+    ^bytes [ckey-pub]
+    (let [{:keys [key-pub key-algo]} @ckey-pub]
+      (enc/cond
+        (instance? java.security.interfaces.ECPublicKey key-pub)
+        (impl/hash-ba-concat :sha-512 (impl/ec-pub-spki key-pub)) ; Providers vary (e.g. compressed points)
+
+        (impl/hybrid-kem? key-algo)
+        (impl/hash-ba-concat :sha-512 ba-hybrid-label (.getEncoded ^java.security.PublicKey key-pub))
+
+        :let [fmt (.getFormat  ^java.security.PublicKey key-pub)
+              ba  (.getEncoded ^java.security.PublicKey key-pub)]
+
+        (and (= fmt "X.509") ba (pos? (alength ba)))
+        (impl/hash-ba-concat :sha-512 ba)
+
+        :else
+        (truss/ex-info! "Public key needs X.509 (SubjectPublicKeyInfo) encoding, unsupported by its provider"
+          {:key-algo key-algo, :format fmt})))))
+
+(let [ba-label      (bytes/str->utf8-ba "Tempel signed-with-2-keypairs v1")
+      ba-key1-label (bytes/str->utf8-ba "Tempel signed-with-2-keypairs v1 key1")]
+
+  (defn- signed-transcript
+    "Returns byte[] signed by sender, see `df/reference-data-formats`.
+    Commits to (post-AKM) `ba-key1` without revealing it, so binds the AKM."
+    ^bytes [sig-algo ba-signer ba-receiver ?ba-sender-copy ?ba-sender-key-id ba-key1 ba-header ba-content]
+    (let [fields [ba-label (bytes/str->utf8-ba (name sig-algo))
+                  ba-signer ba-receiver ?ba-sender-copy ?ba-sender-key-id
+                  (impl/hmac :sha-256 ba-key1 ba-key1-label) ba-header ba-content]]
+
+      (bytes/with-out [out] (reduce (fn [n ba] (+ (long n) 4 (if ba (alength ^bytes ba) 0))) 0 fields)
+        (doseq [ba fields]
+          (.writeInt out (if ba (alength ^bytes ba) 0))
+          (when ba (.write out ^bytes ba)))))))
+
+(defn- pq-floor?
+  "Returns true iff `key-algo` may protect another copy of data for
+  receiver `receiver-key-algo`: anything for classical receivers, else
+  see `impl/ml-kem-backup?`."
+  [receiver-key-algo key-algo]
+  (or (not (impl/ml-kem? receiver-key-algo)) (impl/ml-kem-backup? receiver-key-algo key-algo)))
+
+(defn- sender-copy-ckey-pub
+  "Returns highest-priority public encryption `ChainKey` allowed by `pq-floor?`
+  for sender's copy: from `?read-key`, else from `from`. Throws if none."
+  [key-algo ?read-key from]
+  (let [needs (into [:asymmetric? :asym-cipher-algo] (when (impl/ml-kem? key-algo) [:pq-level]))
+        [ckey-pub t]
+        (try
+          [(some #(when (pq-floor? key-algo (get @% :key-algo)) %)
+             (keys/get-ckeys (if (nil? ?read-key) from ?read-key) :pub :asym-cipher needs nil))]
+          (catch Throwable t [nil t]))]
+
+    (or ckey-pub
+      (truss/ex-info!
+        (str "Sender-readable output needs an encryption key as `:sender-read-key` or in `:from` "
+          "(with ML-KEM receivers: ML-KEM at least as strong, hybrid for hybrid), or `:sender-readable? false`")
+        {:receiver-key-algo key-algo} t))))
+
+(def ^:private sender-copy-flag {:has-sender-copy 5}) ; Local flag
+
+(defn encrypt-signed-with-2-keypairs
+  "Signs the given content byte[] for an intended receiver, then encrypts it
+  so that only that receiver, the sender (by default), and any configured
+  `:backup-key` can decrypt it. Returns a byte[] that includes:
+    - The encrypted content and sender's signature
+    - Optional unencrypted AAD (see `help:aad`)
+    - Envelope data necessary for decryption (specifies algorithms, etc.)
+
+  Naming note: always involves 2 parties (sender, receiver), but uses a 3rd
+  keypair (the sender's encryption key) when `:sender-readable?` is true
+  (the default). Callers typically just provide 2 `KeyChain`s, and the
+  relevant keys get used.
+
+  Takes `KeyChain`s (see `keychain`) and/or `KeyPair`s (see `keypair-create`):
+    `:from` - Sender's private key AND its public key (same `KeyChain` entry
+              or `KeyPair`), with signature support:
+              `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
+    `:to`   - Receiver's public key, with asymmetric cipher support:
+              `:rsa-<nbits>`, `:x25519`, `:ml-kem-768`, `:ml-kem-1024`, `:ml-kem-768-x25519`.
+
+  Uses the highest-priority suitable keys, so algorithms may mix (e.g. an
+  `:ml-kem-768` receiver with an `:rsa-<nbits>` sender). Throws if the
+  sender's highest-priority signing key lacks its public key.
+
+  Sender's copy (`:sender-readable?`, default true):
+    The sender can also decrypt the same output, via the highest-priority
+    public encryption key (asymmetric cipher support) in `:sender-read-key`
+    when given, else in `:from`. Keep only the sender's own keys in
+    `:from`. The private key for reading may be kept elsewhere.
+    With an ML-KEM receiver, this key follows the `:backup-key` rule (see `*config*`).
+    Throws if there's no suitable key, rather than omit the copy. ML-DSA keys
+    can't encrypt, so post-quantum senders need a separate ML-KEM key.
+
+  The signature covers the content, AAD, AKM (without revealing it),
+  algorithms, key wraps, and the identities of the sender's, receiver's,
+  and sender copy's public keys. So, for example, the receiver can't
+  readdress it to someone else.
+
+  Decrypt and verify output with `decrypt-signed-with-2-keypairs`:
+
+    ;; Alice signs and encrypts for Bob, keeping her own copy
+    (encrypt-signed-with-2-keypairs ba-content
+      {:from alice-keychain, :to bob-public-keychain})
+
+    ;; Without a copy for Alice, saving its cost: one extra key wrap
+    ;; (~1.2KB with a hybrid `:ml-kem-768-x25519` key)
+    (encrypt-signed-with-2-keypairs ba-content
+      {:from alice-keychain, :to bob-public-keychain, :sender-readable? false})
+
+    ;; Direct keys
+    (encrypt-signed-with-2-keypairs ba-content
+      {:from alice-ml-dsa-keypair, :to bob-ml-kem-public-key,
+       :sender-read-key alice-ml-kem-public-key})
+
+  Compare:
+    `encrypt-with-1-keypair`  - Only receiver can decrypt, sender unauthenticated.
+    `encrypt-with-2-keypairs` - Either party can create and decrypt (classical only).
+    `sign`                    - Authenticity without encryption.
+
+  Options:
+    `:from`             - See above, required
+    `:to`               - See above, required
+    `:sender-readable?` - See above, default true
+    `:sender-read-key`  - See above
+
+    `:ba-aad` - See `help:aad`, also signed
+    `:ba-akm` - See `help:akm`, bound by the signature but not revealed
+
+    Options above are call options only, except `:ba-aad` and `:ba-akm`.
+    And see `*config*` for details:
+      `hash-algo`, `sym-cipher-algo`, `sig-algo`,
+      `embed-key-ids?`, `backup-key`, `backup-opts`.
+
+    `:embed-key-ids?` embeds the receiver's key id. Sender key ids are
+    never public. An HMAC is always embedded. ML-KEM keys use the ML-KEM
+    profile (see `encrypt-with-1-keypair`). The receiver's key is the
+    primary for `:backup-key`."
+
+  #_(df/reference-data-formats :encrypted-signed-with-2-keypairs-v1)
+  {:arglists
+   '([ba-content
+      {:keys
+       [from to sender-readable? sender-read-key
+        ba-aad ba-akm hash-algo sym-cipher-algo sig-algo
+        embed-key-ids? backup-key backup-opts]}])}
+
+  ^bytes
+  [ba-content opts]
+  (let [{:keys [from to sender-read-key]} opts
+        sender-readable? (get opts :sender-readable? true)
+        {:as opts+
+         :keys
+         [ba-aad ba-akm
+          hash-algo sym-cipher-algo sig-algo
+          embed-key-ids?]}
+        (get-opts+ opts)]
+
+    (when (or (nil? from) (nil? to))
+      (truss/ex-info! "Must provide sender's private key/s as `:from`, and receiver's public key/s as `:to`" {}))
+
+    (when-not (boolean? sender-readable?)
+      (truss/ex-info! "`:sender-readable?` must be true or false" {:given {:type (type sender-readable?)}}))
+
+    (when (and (some? sender-read-key) (not sender-readable?))
+      (truss/ex-info! "`:sender-read-key` contradicts `:sender-readable? false`" {}))
+
+    (have? some? hash-algo sym-cipher-algo)
+
+    (let [recvr-ckey-pub (keys/get-ckeys-asym-cipher to)
+          sendr-ckey-prv (keys/get-ckeys-sig from)
+          sendr-ckey-pub ; Never silently sign with a lower-priority key
+          (or (keys/paired-ckey-pub from sendr-ckey-prv [:asymmetric? :sig-algo])
+            (let [id (.-?key-id ^taoensso.tempel.keys.ChainKey sendr-ckey-prv)]
+              (truss/ex-info!
+                (str "Signing key " (when id (str "`" id "` ")) "needs its public key in the same `KeyChain` entry or `KeyPair`")
+                {:key-id id})))
+
+          {:keys [key-pub key-algo], recvr-key-id :key-id} @recvr-ckey-pub
+          {:keys [key-prv], sendr-key-algo :key-algo, sendr-key-id :key-id} @sendr-ckey-prv
+
+          ?copy-ckey-pub   (when sender-readable? (sender-copy-ckey-pub key-algo sender-read-key from))
+          ?copy-key-algo   (when ?copy-ckey-pub (get @?copy-ckey-pub :key-algo))
+          asym-cipher-algo #(have (get (impl/key-algo-info %) :asym-cipher-algo))
+
+          [hash-algo sym-cipher-algo]
+          (if (some impl/ml-kem? [key-algo ?copy-key-algo])
+            (impl/ml-kem-profile hash-algo sym-cipher-algo)
+            [hash-algo sym-cipher-algo])
+
+          sck        (impl/as-symmetric-cipher-kit sym-cipher-algo)
+          ba-iv      (impl/rand-ba (max (impl/sck-iv-len  sck) impl/min-iv-len))
+          ba-key0    (impl/rand-ba      (impl/sck-key-len sck)) ; Random 1-time symmetric key
+          ba-key1    (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
+
+          ;; Roles separate all wraps from each other and from other uses of these keys
+          ba-ekey0   (impl/encrypt-asymmetric (asym-cipher-algo key-algo) key-algo key-pub ba-key0 :signed-receiver)
+          ?ba-copy-ekey0
+          (when ?copy-ckey-pub
+            (impl/encrypt-asymmetric (asym-cipher-algo ?copy-key-algo) ?copy-key-algo
+              (get @?copy-ckey-pub :key-pub) ba-key0 :signed-sender))
+
+          ?ba-ekey1b (keys/get-backup-key-for-encryption ba-key1 opts+ key-algo :signed-backup)
+          ?ba-recvr-key-id (when embed-key-ids? (bytes/?str->?utf8-ba recvr-key-id))
+          ?ba-sendr-key-id (when embed-key-ids? (bytes/?str->?utf8-ba sendr-key-id))
+
+          ba-header ; Signed
+          (bytes/with-out [out] [64 ba-aad ?ba-recvr-key-id ba-iv ba-ekey0 ?ba-copy-ekey0 ?ba-ekey1b]
+            (df/write-head          out)
+            (df/write-kid           out :envelope :encrypted-signed-with-2-keypairs-v1)
+            (df/write-flags         out sender-copy-flag
+                                    {:has-hmac        true
+                                     :has-backup-key  (boolean ?ba-ekey1b)
+                                     :has-sender-copy (boolean ?ba-copy-ekey0)})
+            (bytes/write-dynamic-ba out ba-aad)
+            (df/write-kid           out :key-algo key-algo)
+            (bytes/write-dynamic-ba out ?ba-recvr-key-id)
+            (df/write-kid           out :hash-algo        hash-algo)
+            (df/write-kid           out :sym-cipher-algo  sym-cipher-algo)
+            (df/write-kid           out :asym-cipher-algo (asym-cipher-algo key-algo))
+            (bytes/write-dynamic-ba out ba-iv)
+            (bytes/write-dynamic-ba out ba-ekey0)
+            (when ?ba-copy-ekey0
+              (df/write-kid           out :key-algo ?copy-key-algo)
+              (bytes/write-dynamic-ba out ?ba-copy-ekey0))
+            (bytes/write-dynamic-ba out ?ba-ekey1b))
+
+          sig-algo  (have (or sig-algo (get (impl/key-algo-info sendr-key-algo) :sig-algo)))
+          _         (signature-algos! sendr-key-algo sig-algo nil)
+          ba-recvr  (key-fp recvr-ckey-pub)
+          ?ba-copy  (when ?copy-ckey-pub (key-fp ?copy-ckey-pub))
+          ba-sig
+          (impl/signature-create sig-algo sendr-key-algo key-prv
+            (signed-transcript sig-algo (key-fp sendr-ckey-pub) ba-recvr ?ba-copy ?ba-sendr-key-id ba-key1 ba-header ba-content))
+
+          ba-payload
+          (bytes/with-out [out] [8 ?ba-sendr-key-id ba-recvr ?ba-copy ba-sig ba-content]
+            (df/write-kid           out :sig-algo sig-algo)
+            (df/write-kid           out :key-algo sendr-key-algo)
+            (bytes/write-dynamic-ba out ?ba-sendr-key-id)
+            (bytes/write-dynamic-ba out ba-recvr)
+            (bytes/write-dynamic-ba out ?ba-copy)
+            (bytes/write-dynamic-ba out ba-sig)
+            (bytes/write-dynamic-ba out ba-content)
+            (df/write-resv          out))
+
+          ba-ecnt
+          (let [ba-key2 (impl/derive-ba-key2 hash-algo ba-key1 ba-iv)]
+            (impl/sck-encrypt sck ba-iv ba-key2 ba-payload ba-aad))]
+
+      (bytes/with-out [out baos] [16 ba-header ba-ecnt (impl/hmac-len hash-algo)]
+        (.write                 out ba-header)
+        (bytes/write-dynamic-ba out ba-ecnt)
+        (df/write-resv          out)
+        (impl/write-ehmac       out baos true hash-algo ba-key1 ba-iv)
+        (df/write-resv          out)))))
+
+(comment (public-data-test (let [kc (keychain)] (encrypt-signed-with-2-keypairs (as-ba "cnt") {:from kc :to kc}))))
+
+(defn decrypt-signed-with-2-keypairs
+  "Complement of `encrypt-signed-with-2-keypairs`.
+
+  Decrypts the given byte[] and verifies that it was signed by the expected
+  sender for its intended receiver. Throws on any failure, and returns
+  nothing (not even AAD) unless verified.
+
+  Return value depends on `:return` option:
+    `:ba-content` - Returns verified decrypted byte[] content (default)
+    `:ba-aad`     - Returns verified unencrypted embedded ?byte[] AAD
+    `:map`        - Returns {:keys [ba-aad ba-content]} map
+
+  Takes `KeyChain`s (see `keychain`) and/or `KeyPair`s (see `keypair-create`)
+  for exactly one of these roles:
+
+    Receiver:
+      (decrypt-signed-with-2-keypairs ba-enc
+        {:as-receiver bob-keychain, :from alice-public-keychain})
+
+      `:as-receiver` - Receiver's private key AND its public key (same
+                       `KeyChain` entry or `KeyPair`). After rotation, keep
+                       old entries (both keys) at lower priority to read
+                       older data.
+      `:from`        - Trusted public key/s for one expected sender.
+                       A `KeyChain` accepts any of its signing keys (e.g.
+                       after rotation). The result doesn't identify which
+                       key signed.
+
+    Sender (sender-readable data only):
+      (decrypt-signed-with-2-keypairs ba-enc {:as-sender alice-keychain})
+      (decrypt-signed-with-2-keypairs ba-enc
+        {:as-sender alice-keychain, :to bob-public-keychain})
+      (decrypt-signed-with-2-keypairs ba-enc
+        {:as-sender alice-signing-public-key, :sender-read-key alice-encryption-keypair})
+
+      `:as-sender`       - Sender's own public signature key/s, and (unless
+                           `:sender-read-key` is given) the private AND
+                           public key used for the sender's copy.
+      `:sender-read-key` - Private AND public key used for the sender's copy.
+      `:to`              - Optional receiver public key/s. When given, also
+                           requires that the data is for one of them.
+
+    Backup key recovery (see `:backup-key` in `*config*`):
+      (decrypt-signed-with-2-keypairs ba-enc
+        {:backup-key backup-keychain, :from alice-public-keychain, :to bob-public-keychain})
+
+      Needs trusted public keys of both sender (`:from`) and receiver (`:to`).
+      Doesn't need the per-call AKM (see `:backup-key` in `*config*`).
+
+  Only accepts output from `encrypt-signed-with-2-keypairs`.
+  Doesn't detect replays: include e.g. a unique id in content or AAD if needed.
+
+  A receiver could disclose the envelope's signature as evidence of authorship.
+
+  Options:
+    Role options above are call options only (`:backup-key` in `*config*`
+    is ignored when decrypting).
+
+    `:ba-akm`      - See `help:akm`, needed by both receiver and sender
+    `:backup-opts` - See `*config*`"
+
+  #_(df/reference-data-formats :encrypted-signed-with-2-keypairs-v1)
+  {:arglists
+   '([ba-encrypted
+      {:keys [as-receiver as-sender backup-key from to sender-read-key
+              return ba-akm backup-opts]
+       :or   {return :ba-content}}])}
+
+  [ba-encrypted opts]
+  (let [{:keys [return as-receiver as-sender backup-key from to sender-read-key]
+         :or   {return :ba-content}} opts
+        {:keys [ba-akm] :as opts+} (get-opts+ opts)
+        role
+        (cond
+          (and as-receiver (nil? as-sender)   (nil? backup-key)    from  (nil? to) (nil? sender-read-key)) :receiver
+          (and as-sender   (nil? as-receiver) (nil? backup-key) (nil? from))                                :sender
+          (and backup-key  (nil? as-receiver) (nil? as-sender)       from        to  (nil? sender-read-key)) :backup
+          :else
+          (truss/ex-info!
+            (str "Must provide exactly one of: `:as-receiver` with `:from`, "
+              "`:as-sender` (optionally with `:to`, `:sender-read-key`), "
+              "or `:backup-key` with `:from` and `:to`")
+            {:given (into #{} (filter #(some? (get opts %)))
+                      [:as-receiver :as-sender :backup-key :from :to :sender-read-key])}))]
+
+    (bytes/with-in [in bais] ba-encrypted
+      (let [env-kid          :encrypted-signed-with-2-keypairs-v1
+            _                (df/read-head!           in)
+            _                (df/read-kid             in :envelope env-kid)
+            flags            (df/read-flags           in (enc/invert-map sender-copy-flag))
+            ?ba-aad          (df/read-dynamic-?ba     in)
+            key-algo         (df/read-kid             in :key-algo)
+            ?recvr-key-id    (df/read-dynamic-?str    in)
+            hash-algo        (df/read-kid             in :hash-algo)
+            sym-cipher-algo  (df/read-kid             in :sym-cipher-algo)
+            asym-cipher-algo (df/read-kid             in :asym-cipher-algo)
+            ba-iv            (df/read-dynamic-ba      in)
+            ba-ekey0         (df/read-dynamic-ba      in)
+            copy?            (contains? flags :has-sender-copy)
+            ?copy-key-algo   (when copy? (df/read-kid        in :key-algo))
+            ?ba-copy-ekey0   (when copy? (df/read-dynamic-ba in))
+            ?ba-ekey1b       (df/read-dynamic-?ba     in)
+            ba-header        (java.util.Arrays/copyOf ^bytes ba-encrypted (- (alength ^bytes ba-encrypted) (.available bais)))
+            ba-ecnt          (df/read-dynamic-ba      in)
+            _                (df/read-resv!           in)
+            ehmac*           (impl/read-ehmac*        in bais ba-encrypted)
+            _                (df/read-resv!           in)
+            _ (when (pos? (.available bais)) (truss/ex-info! "Unexpected trailing data" {}))
+
+            ;; Validate all paths, even if unused
+            _ (when-not (= flags (cond-> #{:has-hmac} ?ba-ekey1b (conj :has-backup-key) copy? (conj :has-sender-copy)))
+                (truss/ex-info! "Unexpected Tempel flags" {:flags flags}))
+
+            _ (when-not (= asym-cipher-algo (get (impl/key-algo-info key-algo) :asym-cipher-algo))
+                (truss/ex-info! "Unexpected asymmetric cipher algorithm for key"
+                  {:asym-cipher-algo asym-cipher-algo, :key-algo key-algo}))
+
+            _ (when copy? (impl/key-algo! ?copy-key-algo [:asymmetric? :asym-cipher-algo]))
+            _ (doseq [[algo ba] [[key-algo ba-ekey0] [?copy-key-algo ?ba-copy-ekey0]]]
+                (when (impl/ml-kem? algo) (impl/ml-kem-wrap-len! algo ba)))
+
+            pq?     (some impl/ml-kem? [key-algo ?copy-key-algo])
+            _       (when pq? (impl/ml-kem-profile! hash-algo sym-cipher-algo))
+            _       (when (and copy? (not (pq-floor? key-algo ?copy-key-algo)))
+                      (truss/ex-info! "Unexpected sender copy for post-quantum data"
+                        {:key-algo key-algo, :sender-copy-key-algo ?copy-key-algo}))
+
+            hmac-pass! (impl/ehmac-checker ehmac* ba-encrypted hash-algo ba-iv false true (if pq? :ml-kem :signed))
+            sck        (impl/as-symmetric-cipher-kit sym-cipher-algo)
+            decrypt
+            (fn [ba-key1]
+              (let [ba-key1 (hmac-pass! ba-key1)
+                    ba-key2 (impl/derive-ba-key2 hash-algo ba-key1 ba-iv)]
+                {:ba-key1    ba-key1
+                 :ba-payload (impl/sck-decrypt sck ba-iv ba-key2 ba-ecnt ?ba-aad)}))
+
+            unwrap ; Receiver and sender: same pre-AKM key0
+            (fn [ckey-prv algo ba-ekey0 role]
+              (let [asym    (get (impl/key-algo-info algo) :asym-cipher-algo)
+                    ba-key0 (impl/decrypt-asymmetric asym algo (get @ckey-prv :key-prv) ba-ekey0 role)]
+                (decrypt (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm))))
+
+            needs    [:asymmetric? :asym-cipher-algo]
+            ?ckeys-to (when (some? to) (keys/get-ckeys to :pub key-algo needs nil)) ; Any (e.g. rotated) key
+
+            {:keys [ba-key1 ba-payload receivers sender-copy]} ; Expected public keys
+            (case role
+              :receiver
+              (keys/try-decrypt-with-keys! `decrypt-signed-with-2-keypairs
+                (some? ?recvr-key-id) (keys/get-ckey-pairs as-receiver key-algo needs ?recvr-key-id)
+                (fn [[ckey-prv ckey-pub]]
+                  (assoc (unwrap ckey-prv key-algo ba-ekey0 :signed-receiver)
+                    :receivers [ckey-pub])))
+
+              :sender
+              (if-not copy?
+                (truss/ex-info! "Data isn't sender-readable (written with `:sender-readable? false`)" {})
+                (keys/try-decrypt-with-keys! `decrypt-signed-with-2-keypairs
+                  false (keys/get-ckey-pairs (if (nil? sender-read-key) as-sender sender-read-key) ?copy-key-algo needs nil)
+                  (fn [[ckey-prv ckey-pub]]
+                    (assoc (unwrap ckey-prv ?copy-key-algo ?ba-copy-ekey0 :signed-sender)
+                      :receivers   ?ckeys-to
+                      :sender-copy ckey-pub))))
+
+              :backup ; Gets key1 directly (without AKM)
+              (let [ba-key1 (keys/get-backup-key-for-decryption ?ba-ekey1b opts opts+ [] :signed-backup)]
+                (assoc (try (decrypt ba-key1) (catch Throwable t (truss/ex-info! impl/error-msg-bad-backup-key {} t)))
+                  :receivers ?ckeys-to)))]
+
+        (bytes/with-in [in bais] ba-payload
+          (let [sig-algo         (df/read-kid             in :sig-algo)
+                sendr-key-algo   (df/read-kid             in :key-algo)
+                ?ba-sendr-key-id (df/read-dynamic-?ba     in)
+                ba-recvr         (df/read-dynamic-ba      in)
+                ?ba-copy         (df/read-dynamic-?ba     in)
+                ba-sig           (df/read-dynamic-ba      in)
+                ba-cnt           (or (df/read-dynamic-?ba in) (byte-array 0))
+                _                (df/read-resv!           in)
+                _ (when (pos? (.available bais)) (truss/ex-info! "Unexpected trailing data" {}))
+                _ (signature-algos! sendr-key-algo sig-algo nil)
+
+                signers (keys/get-ckeys (if (= role :sender) as-sender from) :pub
+                          sendr-key-algo [:asymmetric? :sig-algo] (bytes/?utf8-ba->?str ?ba-sendr-key-id))
+                id?     (fn [ckey-pub ba] (enc/ba= (key-fp ckey-pub) ba))
+                fp?     (fn [ba] (= (alength ^bytes ba) 64))]
+
+            (if (and
+                  (fp? ba-recvr)
+                  (if copy? (and ?ba-copy (fp? ?ba-copy)) (nil? ?ba-copy))
+                  (or (nil? receivers)   (some #(id? % ba-recvr) receivers))
+                  (or (nil? sender-copy) (id? sender-copy ?ba-copy))
+                  (some
+                    (fn [ckey-pub]
+                      (try
+                        (impl/signature-verify sig-algo sendr-key-algo (get @ckey-pub :key-pub)
+                          (signed-transcript sig-algo (key-fp ckey-pub) ba-recvr ?ba-copy ?ba-sendr-key-id ba-key1 ba-header ba-cnt) ba-sig)
+                        (catch Throwable _ false)))
+                    signers))
+
+              (return-val env-kid return ba-cnt ?ba-aad)
+              (truss/ex-info! "Failed to verify Tempel signed data (unexpected sender or receiver, or modified data)" {}))))))))
+
+(comment
+  (let [alice  (keychain)
+        bob    (keychain)
+        ba-enc (encrypt-signed-with-2-keypairs (as-ba "cnt") {:from alice, :to bob, :ba-aad (as-ba "aad")})]
+    [(decrypt-signed-with-2-keypairs ba-enc {:as-receiver bob, :from alice, :return :_test})
+     (decrypt-signed-with-2-keypairs ba-enc {:as-sender alice, :to bob, :return :_test})]))
