@@ -773,6 +773,12 @@
         (is= (dec (enc ba-cnt [kc1 kc2] {:backup-key master-kc               }) nil       {:backup-key master-kc}) {:cnt "cnt"} "+Backup, use backup,  -AKM, -AAD")
         (is= (dec (enc ba-cnt [kc1 kc2] {:backup-key master-kc :ba-akm ba-akm}) nil       {:backup-key master-kc}) {:cnt "cnt"} "+Backup, use backup,  +AKM, -AAD")
 
+        (let [ba-enc (enc ba-cnt [kc1 kc2] {:backup-key master-kc})]
+          [(is= (enc ba-cnt [kc1 kc2] {:require-pq? true})                      {:err "`:require-pq?`"} "Classical only, encrypt")
+           (is= (dec ba-enc [kc1 kc2] {:require-pq? true})                      {:err "`:require-pq?`"} "Classical only, decrypt")
+           (is= (dec ba-enc nil       {:require-pq? true, :backup-key master-kc}) {:err "`:require-pq?`"} "Classical only, decrypt with backup")
+           (is= (dec (enc ba-cnt [kc1 kc2] {:require-pq? false}) [kc1 kc2] {:require-pq? false}) {:cnt "cnt"})])
+
         (is (:passed? (combinatorial-roundtrip-tests! "roundtrip with 2 keypairs" :rand-bytes enc dec [kc1 kc2] [kc1 kc2] [kc1 kc3])))]))
 
    (testing "Encrypted keychains"

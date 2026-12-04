@@ -76,7 +76,7 @@
           read  (kc "read-1"  kem :sender-read-private :sender-read-public)
           alice (kc "alice-1" sig nil                  :sender-public)
           dec   (fn [k opts] (tempel/decrypt-signed-with-keypairs (field k)
-                               (merge {:ba-akm (.getBytes "Tempel fixture AKM" "UTF-8"), :return :_test} opts)))
+                               (merge {:require-pq? pq?, :ba-akm (.getBytes "Tempel fixture AKM" "UTF-8"), :return :_test} opts)))
           ok    {:cnt "Signed for Bob" :aad "Tempel fixture AAD"}]
       [(doseq [opts [{:as-receiver bob, :from alice}
                      {:as-sender alice, :sender-read-key read, :to bob}
