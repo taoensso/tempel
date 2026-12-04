@@ -158,7 +158,7 @@
    :pbkdf-algo          pbkdf/pbkdf-kit-best-available #_:best-available
    :pbkdf-nwf           :ref-100-msecs
    :pbkdf-nwf-max       nil
-   :sym-cipher-algo     :aes-gcm-128-v1
+   :sym-cipher-algo     :aes-gcm-256-v1
 
    :keypair-creator     default-keypair-creator_
    :symmetric-keys      [:random]
@@ -191,10 +191,11 @@
      Default values (*) should be sensible for most common use cases.
 
     `:hash-algo` ∈ #{:md5 :sha-1 *:sha-256 :sha-512}
-      Hash algorithm used for internal HMACs, etc.
+      Hash algorithm used for internal HMACs, key derivation, etc.
       Default: `:sha-256`, there's usually no good reason to change this.
       Signing never uses `:md5` or `:sha-1`, these are upgraded to `:sha-256`.
       Signing with ML-DSA keys always uses `:sha-512`.
+      Encrypting with `:md5` or `:sha-1` needs a 128-bit `:sym-cipher-algo`.
 
     `:pbkdf-algo` ∈ #{*:scrypt-r8p1-v1 :pbkdf2-hmac-sha-256-v1}
       Algorithm to use for password-based key stretching.
@@ -235,19 +236,19 @@
       Set a limit appropriate to your resource budget when accepting untrusted
       envelopes, and also limit request size and concurrency.
 
-    `:sym-cipher-algo` ∈ #{*:aes-gcm-128-v1 :aes-gcm-256-v1 :chacha20-poly1305-v1}
+    `:sym-cipher-algo` ∈ #{:aes-gcm-128-v1 *:aes-gcm-256-v1 :chacha20-poly1305-v1}
       The symmetric cipher algorithm to use. A cipher that supports \"AEAD\"
       (Authenticated Encryption with Associated Data) must generally be provided
       in order to use `:ba-aad` options (see `help:aad`).
 
-      Default: `:aes-gcm-128-v1`, a good general-purpose symmetric cipher with
-      AEAD support.
-
-      AES-256 is also available when a larger security margin is required.
+      Default (since v1.3): `:aes-gcm-256-v1`, a good general-purpose symmetric
+      cipher with AEAD support and a large security margin. The default before
+      v1.3 was `:aes-gcm-128-v1`. Encrypted data names its cipher, so remains
+      readable whatever this option.
 
       Data encrypted for an ML-KEM receiver key (or, in signed encryption,
       sender's copy key) needs a 256-bit AEAD cipher: `:aes-gcm-256-v1` or
-      `:chacha20-poly1305-v1`. Any other value is upgraded to `:aes-gcm-256-v1`.
+      `:chacha20-poly1305-v1`. Other ciphers are upgraded to `:aes-gcm-256-v1`.
       An ML-KEM `:backup-key` on other data (e.g. password or symmetric-key)
       applies this to its own key wrap only.
 
@@ -663,7 +664,7 @@
         (get-opts+ opts)
 
         _           (have? some? hash-algo sym-cipher-algo pbkdf-algo pbkdf-nwf)
-        sck         (impl/as-symmetric-cipher-kit         sym-cipher-algo)
+        sck         (impl/writer-sck sym-cipher-algo hash-algo)
         key-len     (impl/sck-key-len sck)
 
         ba-iv      (impl/rand-ba (max (impl/sck-iv-len sck) impl/min-iv-len))
@@ -821,7 +822,7 @@
         ba-key0    (have enc/bytes? key-sym)
         ?ba-key-id (when embed-key-ids? (bytes/?str->?utf8-ba key-id))
 
-        sck         (impl/as-symmetric-cipher-kit         sym-cipher-algo)
+        sck         (impl/writer-sck sym-cipher-algo hash-algo)
         ba-iv       (impl/rand-ba (max (impl/sck-iv-len sck) impl/min-iv-len))
         ba-key1     (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
 
@@ -944,7 +945,7 @@
 
   ML-KEM keys (`:ml-kem-<n>`, `:ml-kem-768-x25519`; need JVM support, see
   `keychain`) always use a 256-bit AEAD cipher (`:aes-gcm-256-v1` or
-  `:chacha20-poly1305-v1`, any other requested cipher is upgraded to
+  `:chacha20-poly1305-v1`, other ciphers are upgraded to
   `:aes-gcm-256-v1`), `:sha-256` (or `:sha-512` when configured), and an
   embedded HMAC. Any `:backup-key` must then be ML-KEM (see `*config*`).
 
@@ -1043,7 +1044,7 @@
             _ (have? some? hash-algo sym-cipher-algo)
             [hash-algo sym-cipher-algo] (if ml-kem? (impl/ml-kem-profile hash-algo sym-cipher-algo) [hash-algo sym-cipher-algo])
 
-            sck        (impl/as-symmetric-cipher-kit sym-cipher-algo)
+            sck        (impl/writer-sck sym-cipher-algo hash-algo)
             ba-iv      (impl/rand-ba (max (impl/sck-iv-len  sck) impl/min-iv-len))
             ba-key0    (impl/rand-ba      (impl/sck-key-len sck)) ; Random 1-time symmetric key
             ba-key1    (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)
@@ -1302,7 +1303,7 @@
         ?ba-sendr-key-id (when embed-key-ids? (bytes/?str->?utf8-ba sendr-key-id))
 
         ka-algo     (have (or ka-algo (get (impl/key-algo-info key-algo) :ka-algo)))
-        sck         (impl/as-symmetric-cipher-kit         sym-cipher-algo)
+        sck         (impl/writer-sck sym-cipher-algo hash-algo)
         ba-iv       (impl/rand-ba (max (impl/sck-iv-len sck) impl/min-iv-len))
         ba-key1
         (let [ba-key0 (impl/key-shared-create ka-algo key-algo key-prv key-pub)]
@@ -1825,7 +1826,7 @@
             (impl/ml-kem-profile hash-algo sym-cipher-algo)
             [hash-algo sym-cipher-algo])
 
-          sck        (impl/as-symmetric-cipher-kit sym-cipher-algo)
+          sck        (impl/writer-sck sym-cipher-algo hash-algo)
           ba-iv      (impl/rand-ba (max (impl/sck-iv-len  sck) impl/min-iv-len))
           ba-key0    (impl/rand-ba      (impl/sck-key-len sck)) ; Random 1-time symmetric key
           ba-key1    (impl/derive-ba-key1 hash-algo ba-key0 ba-iv ba-akm)

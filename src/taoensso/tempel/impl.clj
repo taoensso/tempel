@@ -442,6 +442,18 @@
         {:expected expected
          :context  `as-symmetric-cipher-kit}))))
 
+(defn writer-sck
+  "Like `as-symmetric-cipher-kit`, but throws unless `hash-algo` (which
+  derives the cipher key) gives a long enough key."
+  [sym-cipher-algo hash-algo]
+  (let [sck (as-symmetric-cipher-kit sym-cipher-algo)]
+    (when (< (hmac-len hash-algo) (sck-key-len sck))
+      (truss/ex-info!
+        (str "`:hash-algo " hash-algo "` derives keys too short for `" sym-cipher-algo "`: "
+          "use `:sha-256` (or explicitly choose a 128-bit cipher like `:aes-gcm-128-v1`)")
+        {:hash-algo hash-algo, :sym-cipher-algo sym-cipher-algo}))
+    sck))
+
 ;;;; Asymmetric crypto
 
 (defn- key-algo-unknown! [x context]
@@ -464,7 +476,7 @@
   `hybrid?` marks a PQ algo combined with a classical one (same `kf-algo` family)."
   [key-algo]
   (case key-algo
-    :symmetric {:symmetric?  true, :sym-cipher-algo :aes-gcm-128-v1}
+    :symmetric {:symmetric?  true, :sym-cipher-algo :aes-gcm-256-v1}
     :rsa       {:asymmetric? true, :wild? true, :kf-algo :rsa}
     :dh        {:asymmetric? true, :wild? true, :kf-algo :dh}
     :ec        {:asymmetric? true, :wild? true, :kf-algo :ec}

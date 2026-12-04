@@ -898,6 +898,15 @@
     (aset-byte ba idx (unchecked-byte (bit-xor 1 (aget ba idx))))
     ba))
 
+(deftest _short-hash-key-len
+  (let [ba-key (impl/rand-ba 32)]
+    (doseq [hash-algo [:md5 :sha-1]]
+      [(is (throws? :ex-info "use `:sha-256`" (tempel/encrypt-with-symmetric-key ba-cnt ba-key {:hash-algo hash-algo})) "Default 256-bit cipher")
+       (is (ba= ba-cnt (tempel/decrypt-with-symmetric-key
+                         (tempel/encrypt-with-symmetric-key ba-cnt ba-key {:hash-algo hash-algo, :sym-cipher-algo :aes-gcm-128-v1})
+                         ba-key))
+         "Explicit 128-bit cipher")])))
+
 (deftest _core-tampering
   (let [ba-aad (as-ba "authenticated public metadata")
         ba-key (impl/rand-ba 32)]
