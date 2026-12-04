@@ -252,6 +252,7 @@
 (defprotocol IKeyChain
   (keychain-info    [kc]             "Returns {:keys [n-sym n-prv n-pub secret?]}")
   (keychain-freeze  [kc]             "Returns {:keys [ba-kc-prv ba-kc-pub ba-kc_]}")
+  (keychain-freeze-pub [kc]          "Returns `ba-kc-pub`, without encoding secret keys")
   (keychain-ckeys   [kc index-path]  "Returns sorted ?[<ChainKey> ... <ChainKey>]")
   (keychain-update  [kc validate? f] "Returns (possibly new) `KeyChain`"))
 
@@ -260,9 +261,10 @@
   ^:private mkc-info
   ^:private mkc-index
   ^:private mkc-freeze
+  ^:private mkc-freeze-part
   ^:private mkc-thaw)
 
-(deftype KeyChain [m-keychain m-info_ m-index_ m-frozen_ ?meta]
+(deftype KeyChain [m-keychain m-info_ m-index_ m-frozen-pub_ m-frozen_ ?meta]
   clojure.lang.IDeref  (deref  [_]       m-keychain)
   clojure.lang.IHashEq (hasheq [_] (hash m-keychain))
 
@@ -273,11 +275,12 @@
 
   clojure.lang.IObj
   (meta     [_  ] ?meta)
-  (withMeta [_ m] (KeyChain. m-keychain m-info_ m-index_ m-frozen_ m))
+  (withMeta [_ m] (KeyChain. m-keychain m-info_ m-index_ m-frozen-pub_ m-frozen_ m))
 
   IKeyChain
   (keychain-info    [_] @m-info_)
   (keychain-freeze  [_] @m-frozen_)
+  (keychain-freeze-pub [_] @m-frozen-pub_)
   (keychain-ckeys   [_ index-path] (not-empty (get-in @m-index_ index-path)))
   (keychain-update  [this validate? f]
     (let [new-mkc (f m-keychain)]
@@ -290,11 +293,13 @@
 (enc/def-print-impl [kc KeyChain] (str "#" kc))
 (defn  ^:public keychain? [x] (instance? KeyChain x))
 (defn-         -keychain  [?meta m-keychain]
-  (KeyChain.            m-keychain
-    (delay (mkc-info    m-keychain))
-    (delay (mkc-index   m-keychain))
-    (delay (mkc-freeze  m-keychain))
-    ?meta))
+  (let [frozen-pub_ (delay (mkc-freeze-part m-keychain :ba-kc-pub))]
+    (KeyChain.            m-keychain
+      (delay (mkc-info    m-keychain))
+      (delay (mkc-index   m-keychain))
+      frozen-pub_
+      (delay (mkc-freeze  m-keychain frozen-pub_))
+      ?meta)))
 
 (defn keychain-thaw
   "Thaws `KeyChain` from frozen byte[]s."
@@ -602,10 +607,10 @@
 
 (comment (= (mkc-index reference-mkc) reference-midx))
 
-(defn- mkc-freeze
-  "Returns {:keys [ba-kc-prv ba-kc-pub ba-kc_]}."
+(defn- mkc-freeze-part
+  "Returns frozen `KeyChain` part byte[] for given `mode` ∈ #{:ba-kc-prv :ba-kc-pub}."
   #_(df/reference-data-formats :keychain-<part>-v1)
-  [m-keychain]
+  [m-keychain mode]
   (have? map? m-keychain)
   (let [fail! (fn [msg ex-data] (truss/ex-info! msg ex-data))
         entry-fn ; => ?{:keys [key-type key-algo priority key-ba]}
@@ -638,57 +643,60 @@
                  :priority (have priority)
                  :key-ba   (key-ba-fn key-cnt)}))))
 
-        freeze-part
-        (fn [mode env-kid]
-          (let [entry-fn ; => ?{:keys [key-type key-algo priority key-ba]}
-                (case mode
-                  :ba-kc-pub
-                  (fn [key-id mkc-entry]
-                    (entry-fn key-id mkc-entry :key-pub java.security.PublicKey
-                      #(have (.getEncoded ^java.security.PrivateKey %))))
+        [env-kid entry-fn] ; entry-fn => ?{:keys [key-type key-algo priority key-ba]}
+        (case mode
+          :ba-kc-pub
+          [:keychain-pub-v1
+           (fn [key-id mkc-entry] ; Never touches secret keys
+             (entry-fn key-id mkc-entry :key-pub java.security.PublicKey
+               #(have (.getEncoded ^java.security.PublicKey %))))]
 
-                  :ba-kc-prv
-                  (fn [key-id mkc-entry]
-                    (or
-                      (entry-fn key-id mkc-entry :key-sym enc/bytes-class identity)
-                      (entry-fn key-id mkc-entry :key-prv java.security.PrivateKey
-                        #(have (.getEncoded ^java.security.PrivateKey %)))
-                      {:key-type nil} ; Include all key-ids for `mkc-next-key-id`, etc.
-                      ))
+          :ba-kc-prv
+          [:keychain-prv-v1
+           (fn [key-id mkc-entry]
+             (or
+               (entry-fn key-id mkc-entry :key-sym enc/bytes-class identity)
+               (entry-fn key-id mkc-entry :key-prv java.security.PrivateKey
+                 #(have (.getEncoded ^java.security.PrivateKey %)))
+               {:key-type nil} ; Include all key-ids for `mkc-next-key-id`, etc.
+               ))]
 
-                  (truss/unexpected-arg! mode
-                    {:expected #{:ba-kc-prv :ba-kc-pub}
-                     :context  `mkc-freeze}))
+          (truss/unexpected-arg! mode
+            {:expected #{:ba-kc-prv :ba-kc-pub}
+             :context  `mkc-freeze-part}))
 
-                mkc
-                (reduce-kv
-                  (fn [m key-id mkc-entry]
-                    (if-let [entry (entry-fn key-id mkc-entry)]
-                      (assoc  m key-id entry)
-                      (dissoc m key-id)))
-                  m-keychain
-                  m-keychain)]
+        mkc
+        (reduce-kv
+          (fn [m key-id mkc-entry]
+            (if-let [entry (entry-fn key-id mkc-entry)]
+              (assoc  m key-id entry)
+              (dissoc m key-id)))
+          m-keychain
+          m-keychain)]
 
-            (bytes/with-out [out] [8192]
-              (df/write-head      out)
-              (df/write-kid       out :envelope env-kid)
-              (df/write-flags     out nil nil)
-              (df/write-resv      out)
-              (bytes/write-ushort out (count mkc))
-              (bytes/write-ushort out 0) ; Reserved for possible idx, etc.
-              (enc/run-kv!
-                (fn [key-id {:keys [key-type key-algo priority key-ba]}]
-                  (bytes/write-dynamic-str  out key-id)
-                  (df/write-kid             out :key-type key-type)
-                  (when key-type
-                    (df/write-kid           out :key-algo key-algo)
-                    (bytes/write-ushort     out priority)
-                    (bytes/write-dynamic-ba out key-ba)))
-                mkc)
-              (df/write-resv out))))
+    (bytes/with-out [out] [8192]
+      (df/write-head      out)
+      (df/write-kid       out :envelope env-kid)
+      (df/write-flags     out nil nil)
+      (df/write-resv      out)
+      (bytes/write-ushort out (count mkc))
+      (bytes/write-ushort out 0) ; Reserved for possible idx, etc.
+      (enc/run-kv!
+        (fn [key-id {:keys [key-type key-algo priority key-ba]}]
+          (bytes/write-dynamic-str  out key-id)
+          (df/write-kid             out :key-type key-type)
+          (when key-type
+            (df/write-kid           out :key-algo key-algo)
+            (bytes/write-ushort     out priority)
+            (bytes/write-dynamic-ba out key-ba)))
+        mkc)
+      (df/write-resv out))))
 
-        ba-kc-prv (freeze-part :ba-kc-prv :keychain-prv-v1)
-        ba-kc-pub (freeze-part :ba-kc-pub :keychain-pub-v1)]
+(defn- mkc-freeze
+  "Returns {:keys [ba-kc-prv ba-kc-pub ba-kc_]}."
+  [m-keychain ba-kc-pub_]
+  (let [ba-kc-prv (mkc-freeze-part m-keychain :ba-kc-prv)
+        ba-kc-pub (force ba-kc-pub_)]
 
     {:ba-kc-prv ba-kc-prv
      :ba-kc-pub ba-kc-pub
@@ -701,9 +709,9 @@
 (comment
   (enc/map-vals count (keychain-freeze (keychain {:empty? true})))
   (let [{:keys [ba-kc-prv ba-kc-pub]}
-        (mkc-freeze
-          @(keychain {:symmetric-keys      [(impl/rand-ba 32)]
-                      :asymmetric-keypairs [(impl/keypair-create :rsa-1024)]}))]
+        (keychain-freeze
+          (keychain {:symmetric-keys      [(impl/rand-ba 32)]
+                     :asymmetric-keypairs [(impl/keypair-create :rsa-1024)]}))]
     [(count ba-kc-prv)
      (count ba-kc-pub)]))
 
@@ -769,7 +777,7 @@
 (comment
   (let [kc (keychain {:symmetric-keys      [(impl/rand-ba 32)]
                       :asymmetric-keypairs [(impl/keypair-create :rsa-1024)]})
-        {:keys  [ba-kc-prv ba-kc-pub]} (mkc-freeze @kc)]
+        {:keys  [ba-kc-prv ba-kc-pub]} (keychain-freeze kc)]
     (= (mkc-thaw ba-kc-prv ba-kc-pub) @kc)))
 
 ;;;;; Integration API

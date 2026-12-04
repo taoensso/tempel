@@ -525,7 +525,7 @@
 
   Thaw (deserialize) output with: `keychain-thaw-public`."
   ^bytes [keychain]
-  (aclone ^bytes (get (keys/keychain-freeze keychain) :ba-kc-pub))) ; Copy of cached
+  (aclone ^bytes (keys/keychain-freeze-pub keychain))) ; Copy of cached
 
 (defn keychain-thaw-public
   "Complement of `keychain-freeze-public`.

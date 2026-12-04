@@ -453,6 +453,22 @@
                [(is (empty? (keychain->prv-keys kc-thawed))                         "No private keys in public KeyChain")
                 (is (=      (keychain->pub-keys kc-thawed) (keychain->pub-keys kc)) "All public keys in public KeyChain")]))))))
 
+   (testing "Public serialization never encodes secret keys"
+     (let [^java.security.KeyPair kp (tempel/keypair-create :rsa-1024)
+           prv (.getPrivate kp)
+           nonexportable
+           (reify java.security.interfaces.RSAPrivateKey
+             (getModulus         [_] (.getModulus ^java.security.interfaces.RSAKey prv))
+             (getPrivateExponent [_] (throw (UnsupportedOperationException. "Non-exportable key")))
+             (getAlgorithm       [_] "RSA")
+             (getFormat          [_] nil)
+             (getEncoded         [_] (throw (UnsupportedOperationException. "Non-exportable key"))))
+
+           kc #(-> (keys/keychain {:empty? true})
+                 (keys/keychain-add-symmetric-key      :random {:key-id "a"})
+                 (keys/keychain-add-asymmetric-keypair (java.security.KeyPair. (.getPublic kp) %) {:key-id "b", :priority 7}))]
+       (is (ba= (tempel/keychain-freeze-public (kc prv)) (tempel/keychain-freeze-public (kc nonexportable))))))
+
    (testing "Serialization of encrypted KeyChains"
      (let [kc (->
                 (keys/keychain {:symmetric-keys      [#_1 :random]
