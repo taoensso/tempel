@@ -54,7 +54,10 @@ See for intro and usage:
 
 ;; Create a new private `KeyChain`:
 (def my-keychain! (tempel/keychain))
-;; => {:n-sym 1, :n-prv 2, :n-pub 2, :secret? true}
+;; => #taoensso.tempel.KeyChain[{:n-sym 1, :n-prv 3, :n-pub 3, :secret? true} 0x424af8e5]
+;; Includes post-quantum keys since v1.3 (needs JVM support:
+;; OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+).
+;; For classical keys only: (tempel/keychain {:asymmetric-keypairs [:rsa-3072 :dh-3072]})
 
 ;; Use our `KeyChain` to encrypt some data:
 (def my-encrypted-data

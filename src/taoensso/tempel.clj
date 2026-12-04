@@ -162,7 +162,7 @@
 
    :keypair-creator     default-keypair-creator_
    :symmetric-keys      [:random]
-   :asymmetric-keypairs [:rsa-3072 :dh-3072]
+   :asymmetric-keypairs [:dh-3072 :ml-kem-768-x25519 :ml-dsa-65-ed25519] ; Last added gets top priority
 
    :embed-key-ids?      true
    :embed-hmac?         true
@@ -280,15 +280,23 @@
       Default: a single random symmetric key.
 
     `:asymmetric-keypairs`
-      Asymmetric keypairs to add to new `KeyChain`s.
+      Asymmetric keypairs to add to new `KeyChain`s, in order (each added
+      key gets top priority, so later keys are preferred for writing).
       See `keychain`, `keychain-add-missing-recommended-keys` for details.
 
-      Default:
-        - A single new `:rsa-3072` keypair, and
-        - A single new `:dh-3072`  keypair
+      Default (since v1.3): `[:dh-3072 :ml-kem-768-x25519 :ml-dsa-65-ed25519]`
+        - `:ml-kem-768-x25519` (hybrid post-quantum) for encryption,
+          confidential while either ML-KEM-768 or X25519 holds,
+        - `:ml-dsa-65-ed25519` (hybrid post-quantum) for signing,
+          unforgeable while either ML-DSA-65 or Ed25519 holds,
+        - `:dh-3072` for (classical) `encrypt-with-2-keypairs`.
 
-      Together these support all common Tempel functionality, and are a
-      reasonable choice in most cases.
+      Together these support all Tempel functionality. The post-quantum
+      keys need JVM support (OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+),
+      creating them throws otherwise: Tempel never silently substitutes
+      classical keys. For classical-only `KeyChain`s (e.g. for older JVMs
+      or Tempel readers), use `[:rsa-3072 :dh-3072]` (the default before
+      v1.3).
 
     `:embed-key-ids?` (relevant only when encrypting)
       Should key ids be embedded in encrypted output when using `KeyChain`s?
@@ -1733,7 +1741,7 @@
       {:from alice-keychain, :to bob-public-keychain})
 
     ;; Without a copy for Alice, saving its cost: one extra key wrap
-    ;; (~1.2KB with a hybrid `:ml-kem-768-x25519` key)
+    ;; (~1.2KB with the default hybrid `:ml-kem-768-x25519` key)
     (encrypt-signed-with-keypairs ba-content
       {:from alice-keychain, :to bob-public-keychain, :sender-readable? false})
 

@@ -605,7 +605,9 @@
               (long (get (key-algo-info ?primary-key-algo) :pq-level)))
           (or (hybrid? backup-key-algo) (not (hybrid? ?primary-key-algo))))))))
 
-(def ^:private pq-jvm-remedy "Upgrade the JDK (OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+).")
+(def ^:private pq-jvm-remedy
+  (str "Upgrade the JDK (OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+), or for `KeyChain`s "
+    "use the classical recipe `{:asymmetric-keypairs [:rsa-3072 :dh-3072]}`."))
 
 (def ^:private pq-jvm?_
   "True iff the JVM reads seed-format ML-DSA and ML-KEM private keys (older

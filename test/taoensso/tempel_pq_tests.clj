@@ -511,10 +511,29 @@
              (is (some? (f-dec (write f-enc k1024) k1024 {})) "Without `:require-pq?`")
              (is (throws? :ex-info "Embedded key copy" (f-dec (write f-enc k1024) k1024 pq))))))])))
 
+;;;; Default `KeyChain`s (v1.3+)
+
+(def ^:private classical {:asymmetric-keypairs [:rsa-3072 :dh-3072]}) ; Default before v1.3
+
+(deftest _default-keychain
+  (let [cnt  (as-ba "cnt")
+        algo #(:key-algo (tempel/public-data %))]
+    (is (= #{:symmetric :rsa-3072 :dh-3072}
+          (set (map :key-algo (vals @(tempel/keychain classical))))) "Classical recipe")
+    (if-not (and (jca? "ML-KEM-768") (jca? "ML-DSA-65"))
+      (is (throws? :ex-info "seed-format private keys. Upgrade the JDK" (tempel/keychain)) "Names remedies")
+      (let [kc  (tempel/keychain)
+            pub (tempel/keychain-thaw-public (tempel/keychain-freeze-public kc))
+            ba  (tempel/encrypt-signed-with-keypairs cnt {:from kc, :to pub})]
+        [(is (= [:ml-kem-768-x25519 :ml-dsa-65-ed25519 :dh-3072]
+              (mapv algo [(tempel/encrypt-with-1-keypair cnt pub) (tempel/sign cnt kc)
+                          (tempel/encrypt-with-2-keypairs cnt pub kc)])))
+         (is (ba= cnt (tempel/decrypt-signed-with-keypairs ba {:as-receiver kc, :from pub, :require-pq? true})))
+         (is (ba= cnt (tempel/decrypt-signed-with-keypairs ba {:as-sender kc, :require-pq? true})))]))))
+
 (deftest _keychain-add-missing-recommended-keys
   (when (every? jca? ["ML-KEM-768" "ML-DSA-65" "ML-KEM-1024" "ML-DSA-87"])
-    (let [rec    {:asymmetric-keypairs [:dh-3072 :ml-kem-768-x25519 :ml-dsa-65]}
-          add    (fn [kc & [opts]] (tempel/keychain-add-missing-recommended-keys kc (merge rec opts)))
+    (let [add    tempel/keychain-add-missing-recommended-keys
           cnt    (as-ba "cnt")
           writes #(mapv (comp :key-algo tempel/public-data)
                     [(tempel/encrypt-with-1-keypair cnt %) (tempel/sign cnt %)])
@@ -524,5 +543,5 @@
           both   (tempel/keychain {:asymmetric-keypairs [:ml-kem-1024 :ml-kem-768]})]
       [(is (= [:ml-kem-1024 :ml-dsa-87] (writes mixed)) "New compatibility keys do not displace PQ")
        (is (identical? mixed (add mixed)))
-       (is (= [:rsa-3072 :ml-dsa-65] (writes (add staged))) "Existing staged keys retain priority")
+       (is (= [:rsa-3072 :ml-dsa-65-ed25519] (writes (add staged))) "Existing staged keys retain priority")
        (is (identical? both (add both {:asymmetric-keypairs [:ml-kem-768 :ml-kem-1024]})))])))
