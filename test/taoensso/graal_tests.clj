@@ -26,7 +26,21 @@
   (let [v (Runtime/version), u (.update v)]
     (case (.feature v) 17 (>= u 21), 21 (>= u 13), 25 (>= u 4), 26 (>= u 2), (>= (.feature v) 27))))
 
+(defn- default-keychain []
+  (let [content (byte-array [1 2 3])
+        kc      (try (tempel/keychain)
+                  (catch clojure.lang.ExceptionInfo e
+                    (assert (not (pq?)) (str "Default keychain failed: " (ex-message e)))
+                    (assert (.contains (str (ex-message e)) "JVM support") (str "Unclear error: " (ex-message e)))
+                    (tempel/keychain {:asymmetric-keypairs [:rsa-3072 :dh-3072]})))] ; Classical recipe
+    (assert (java.util.Arrays/equals content
+              ^bytes (tempel/decrypt-with-1-keypair (tempel/encrypt-with-1-keypair content kc) kc))
+      "Default keychain decryption failed")
+    (assert (= (if (pq?) :ml-dsa-65-ed25519 :rsa-3072) (:key-algo (tempel/public-data (tempel/sign content kc))))
+      "Unexpected default signing key")))
+
 (defn -main [& _]
+  (default-keychain)
   (round-trip :x25519 :ed25519)
   (when (pq?)
     (round-trip :ml-kem-768        :ml-dsa-65)

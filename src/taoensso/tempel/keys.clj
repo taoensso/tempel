@@ -557,9 +557,29 @@
     `:symmetric-keys`      - Seq of keys     given to `keychain-add-symmetric-key`
     `:asymmetric-keypairs` - Seq of keypairs given to `keychain-add-asymmetric-keypair`
 
-  (keychain
-    :symmetric-keys      [:random :random (byte-array [1 2 3 4))]
-    :asymmetric-keypairs [:rsa-1024 :dh-1024 :ec-secp384r1])
+  Supplied options override the corresponding `*config*` values.
+  Keys are added in order, each with top priority, so later keys are
+  preferred for writing (encryption, signing).
+
+  Common recipes:
+
+    ;; Default (since v1.3): symmetric key, DH, and hybrid post-quantum
+    ;; ML-KEM-768 + X25519 (for encryption), ML-DSA-65 + Ed25519 (for signing).
+    ;; Needs JVM support for post-quantum keys (OpenJDK 17.0.21+, 21.0.13+,
+    ;; 25.0.4+, or 27+), else throws.
+    (keychain)
+
+    ;; Classical-only (the default before v1.3), e.g. for older JVMs,
+    ;; or when older Tempel versions need to read the `KeyChain`:
+    (keychain {:asymmetric-keypairs [:rsa-3072 :dh-3072]})
+
+    ;; Without classical `encrypt-with-2-keypairs` support:
+    (keychain {:asymmetric-keypairs [:ml-kem-768-x25519 :ml-dsa-65-ed25519]})
+
+  Pure `:ml-kem-<n>` and `:ml-dsa-<n>` (no X25519 or Ed25519) are also
+  available, e.g. `:ml-kem-1024` with `:ml-dsa-87` for a larger post-quantum
+  margin.
+  To upgrade an existing `KeyChain`, see `keychain-add-missing-recommended-keys`.
 
   Options:
     `:empty?` - When truthy, returns a `KeyChain` without any keys
@@ -567,9 +587,9 @@
                 specified in call options (ignores any keys specified in `*config*`)
 
     And see `*config*` for details:
-      `symmetric-keys`, `asymmetric-keys`, `keypair-creator`."
+      `symmetric-keys`, `asymmetric-keypairs`, `keypair-creator`."
 
-  {:arglists '([& [{:keys [empty? only? symmetric-keys asymmetric-keys keypair-creator]}]])}
+  {:arglists '([& [{:keys [empty? only? symmetric-keys asymmetric-keypairs keypair-creator]}]])}
   [& [opts]]
   (let [{:keys [empty? only?]} opts]
     (if empty?
@@ -1336,7 +1356,6 @@
     ba-ekc))
 
 (comment
-  ;; [3696 127 166] bytes
   [(let [kc (keychain)               ]                            (count (keychain-encrypt kc {:password "pwd"})))
    (let [kc (keychain {:empty? true})]                            (count (keychain-encrypt kc {:password "pwd"})))
    (let [kc (keychain {:only?  true, :symmetric-keys [:random]})] (count (keychain-encrypt kc {:password "pwd"})))])

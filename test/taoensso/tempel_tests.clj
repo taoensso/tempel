@@ -23,6 +23,11 @@
 
 (comment (keychain->pub-keys (keys/keychain)))
 
+(def classical
+  "`keychain` opts for classical keys (default before v1.3). Tests in this
+  ns need only classical JVM support, see `tempel-pq-tests` for defaults."
+  {:asymmetric-keypairs [:rsa-3072 :dh-3072]})
+
 ;;;; Implementation
 
 (deftest _headers
@@ -320,7 +325,7 @@
          (keys/keychain {:only? true, :asymmetric-keypairs [:dh-1024], :keypair-creator (constantly (impl/keypair-create :rsa-1024))}))
      "Creator must return the requested key algo")
 
-   (is (keys/keychain? (keys/keychain)))
+   (is (keys/keychain? (keys/keychain classical)))
    (is (= (kci (keys/keychain {:empty? true}))                                             {:secret? false}))
    (is (= (kci (keys/keychain {:symmetric-keys nil, :asymmetric-keypairs nil}))            {:secret? false}))
    (is (= (kci (keys/keychain {:only? true, :symmetric-keys [:random]}))                   {:secret? true, :n-sym 1}))
@@ -553,7 +558,7 @@
   (def ba-!aad   (as-ba "!aad"))
   (def ba-akm    (as-ba  "akm"))
   (def ba-!akm   (as-ba "!akm"))
-  (def master-kc (keys/keychain)))
+  (def master-kc (keys/keychain classical)))
 
 (defmacro is= [form expect & [msg]]
   (if-let [expect-err (:err expect)]
@@ -675,8 +680,8 @@
         {:msecs-elapsed msecs-elapsed :passed @n-passed :passed? true}))))
 
 (comment
-  (let [kc1 (-> (keys/keychain) (keys/keychain-add-symmetric-key :random {:key-id "a"}))
-        kc2 (-> (keys/keychain) (keys/keychain-add-symmetric-key :random {:key-id "a"}))]
+  (let [kc1 (-> (keys/keychain classical) (keys/keychain-add-symmetric-key :random {:key-id "a"}))
+        kc2 (-> (keys/keychain classical) (keys/keychain-add-symmetric-key :random {:key-id "a"}))]
 
     (combinatorial-roundtrip-tests! "roundtrip with symmetric key" :rand-bytes
       (fn enc-fn [ba-cnt key-sym opts] (tempel/encrypt-with-symmetric-key ba-cnt key-sym opts))
@@ -724,8 +729,8 @@
    (testing "Encryption with symmetric key"
      (let [enc (fn [ba-cnt key-sym opts] (tempel/encrypt-with-symmetric-key ba-cnt key-sym (merge {}               opts)))
            dec (fn [ba-enc key-sym opts] (tempel/decrypt-with-symmetric-key ba-enc key-sym (merge {:return :_test} opts)))
-           kc1 (-> (keys/keychain) (keys/keychain-add-symmetric-key :random {:key-id "a"}))
-           kc2 (-> (keys/keychain) (keys/keychain-add-symmetric-key :random {:key-id "a"}))]
+           kc1 (-> (keys/keychain classical) (keys/keychain-add-symmetric-key :random {:key-id "a"}))
+           kc2 (-> (keys/keychain classical) (keys/keychain-add-symmetric-key :random {:key-id "a"}))]
 
        [(is (throws? :ex-info "must be a byte[]" (enc ba-cnt kc1 {:ba-akm "akm"})) "Non-byte[] AKM isn't silently ignored")
         (is (throws? :ex-info "must be a byte[]" (tempel/keychain-decrypt (tempel/keychain-encrypt kc1 {:key-sym (as-ba 32 "k")}) {:key-sym (as-ba 32 "k") :ba-akm "akm"})) "Nor mistaken for a bad key")
@@ -751,8 +756,8 @@
    (testing "Encryption with 1 keypair"
      (let [enc (fn [ba-cnt key-pub opts] (tempel/encrypt-with-1-keypair ba-cnt key-pub (merge {}               opts)))
            dec (fn [ba-enc key-prv opts] (tempel/decrypt-with-1-keypair ba-enc key-prv (merge {:return :_test} opts)))
-           kc1 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :rsa-1024 {:key-id "a"}))
-           kc2 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :rsa-1024 {:key-id "a"}))]
+           kc1 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :rsa-1024 {:key-id "a"}))
+           kc2 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :rsa-1024 {:key-id "a"}))]
 
        [(every? boolean
           (flatten
@@ -780,9 +785,9 @@
    (testing "Encryption with 2 keypairs"
      (let [enc (fn [ba-cnt [key-pub key-prv] opts] (tempel/encrypt-with-2-keypairs ba-cnt key-pub key-prv (merge {}               opts)))
            dec (fn [ba-enc [key-prv key-pub] opts] (tempel/decrypt-with-2-keypairs ba-enc key-prv key-pub (merge {:return :_test} opts)))
-           kc1 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :dh-3072 {:key-id "r"}))
-           kc2 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :dh-3072 {:key-id "s"}))
-           kc3 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :dh-3072 {:key-id "s"}))]
+           kc1 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :dh-3072 {:key-id "r"}))
+           kc2 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :dh-3072 {:key-id "s"}))
+           kc3 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :dh-3072 {:key-id "s"}))]
 
        [(is= (dec (enc ba-cnt [kc1 kc2] {              }) [kc1 kc2] {               }) {:cnt "cnt"}             "-AKM, -AAD")
         (is= (dec (enc ba-cnt [kc1 kc2] {:ba-akm ba-akm}) [kc1 kc2] {:ba-akm ba-akm }) {:cnt "cnt"}             "+AKM, -AAD")
@@ -856,8 +861,8 @@
    (testing "Signing"
      (let [sig (fn [ba-cnt    key-prv opts] (tempel/sign   ba-cnt    key-prv (merge {}               opts)))
            ver (fn [ba-signed key-pub opts] (tempel/signed ba-signed key-pub (merge {:return :_test} opts)))
-           kc1 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :rsa-3072 {:key-id "a"}))
-           kc2 (-> (keys/keychain) (keys/keychain-add-asymmetric-keypair :rsa-3072 {:key-id "a"}))]
+           kc1 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :rsa-3072 {:key-id "a"}))
+           kc2 (-> (keys/keychain classical) (keys/keychain-add-asymmetric-keypair :rsa-3072 {:key-id "a"}))]
 
        [(is= (ver (sig ba-cnt kc1 {              })  kc1 {               }) {}           "-AKM, -AAD")
         (is= (ver (sig ba-cnt kc1 {:ba-akm ba-akm})  kc1 {:ba-akm ba-akm }) {}           "+AKM, -AAD")
@@ -1179,7 +1184,7 @@
        (is (ba= ba-cnt (tempel/decrypt-with-1-keypair ba-enc nil {:backup-key kc})) "Mixed RSA + X25519 backup"))]))
 
 (deftest _keychain-decrypt-errors
-  (is (nil? (tempel/keychain-decrypt (tempel/keychain-encrypt (keys/keychain) {:key-sym (as-ba 32)}) {:password "pwd"}))
+  (is (nil? (tempel/keychain-decrypt (tempel/keychain-encrypt (keys/keychain classical) {:key-sym (as-ba 32)}) {:password "pwd"}))
     "Password given for keychain encrypted with key")
 
   (when-not pbkdf/have-dep-pbkdf-scrypt?

@@ -14,7 +14,10 @@
 
 ;; Create a new private `KeyChain`:
 (def my-keychain! (tempel/keychain))
-;; => {:n-sym 1, :n-prv 2, :n-pub 2, :secret? true}
+;; => #taoensso.tempel.KeyChain[{:n-sym 1, :n-prv 3, :n-pub 3, :secret? true} 0x424af8e5]
+;; Includes post-quantum keys since v1.3 (needs JVM support:
+;; OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+).
+;; For classical keys only: (tempel/keychain {:asymmetric-keypairs [:rsa-3072 :dh-3072]})
 
 ;; Use our `KeyChain` to encrypt some data:
 (def my-encrypted-data
@@ -57,21 +60,23 @@
 
 ;; Eval a `KeyChain` to get some basic info about it:
 alice-keychain
-;; => KeyChain[{:n-sym 1, :n-prv 2, :n-pub 2, :secret? true} 0x424af8e5]
-;; => 1 symmetric key, 2 private keys, 2 public keys
+;; => #taoensso.tempel.KeyChain[{:n-sym 1, :n-prv 3, :n-pub 3, :secret? true} 0x424af8e5]
+;; => 1 symmetric key, 3 private keys, 3 public keys
 ;; Note that this `KeyChain` contains secret data (private keys)!
 
 ;; Deref a `KeyChain` to get detailed info about it:
 @alice-keychain
 ;; =>
-;; {"1" {:key-algo :symmetric, :priority 0, :key-sym ChainKey, :length 32},
-;;  "2" {:key-algo :rsa-3072,  :priority 1, :key-prv ChainKey, :key-pub ChainKey[]},
-;;  "3" {:key-algo :dh-3072,   :priority 2, :key-prv ChainKey, :key-pub ChainKey[]}}
+;; {"1" {:key-algo :symmetric,         :priority 0, :key-sym ChainKey, :length 32},
+;;  "2" {:key-algo :dh-3072,           :priority 1, :key-prv ChainKey, :key-pub ChainKey[]},
+;;  "3" {:key-algo :ml-kem-768-x25519, :priority 2, :key-prv ChainKey, :key-pub ChainKey[]},
+;;  "4" {:key-algo :ml-dsa-65-ed25519, :priority 3, :key-prv ChainKey, :key-pub ChainKey[]}}
 
 ;; Note that Alice's `KeyChain` contains:
 ;;  - 1x 256  bit symmetric key
-;;  - 1x 3072 bit RSA keypair (private + public)
-;;  - 1x 3072 but DH  keypair (private + public)
+;;  - 1x 3072 bit DH keypair (private + public)
+;;  - 1x ML-KEM-768 + X25519 hybrid keypair (post-quantum, for encryption)
+;;  - 1x ML-DSA-65 + Ed25519 hybrid keypair (post-quantum, for signing)
 ;;
 ;; It's not important to understand yet what any of that means, these are
 ;; reasonable defaults that'll work well together to support the entire Tempel API.
@@ -89,11 +94,11 @@ alice-keychain
 
 ;; We can always retrieve Alice's public keys, even without her password:
 (tempel/public-data alice-encrypted-keychain)
-;; => {:kind :encrypted-keychain, :version 1, :keychain #taoensso.tempel.keys.KeyChain[{:n-pub 2, :secret? false} 0x659d9061]}
+;; => {:kind :encrypted-keychain, :version 1, :keychain #taoensso.tempel.KeyChain[{:n-pub 3, :secret? false} 0x659d9061], :has-hmac? true}
 
 ;; And if we have her password, we can get back everything:
 (tempel/keychain-decrypt alice-encrypted-keychain {:password "Alice's secret password"})
-;; => KeyChain[{:n-sym 1, :n-prv 2, :n-pub 2, :secret? true} 0x8534bd]
+;; => #taoensso.tempel.KeyChain[{:n-sym 1, :n-prv 3, :n-pub 3, :secret? true} 0x8534bd]
 
 ;; Equality works as you'd expect for `KeyChain`s:
 (=
@@ -139,7 +144,7 @@ alice-keychain
     (tempel/keychain-thaw-public (tempel/keychain-freeze-public kc))))
 
 admin-public-keychain
-;; => #taoensso.tempel.keys.KeyChain[{:n-pub 2, :secret? false} 0x47230e9]
+;; => #taoensso.tempel.KeyChain[{:n-pub 3, :secret? false} 0x47230e9]
 
 ;; Note that because of the high value of this admin account (it'll have access
 ;; to all other user data), we've chosen to override (increase) the default
