@@ -1285,7 +1285,7 @@
         [hash-algo sym-cipher-algo] (if ml-kem? (impl/ml-kem-profile hash-algo sym-cipher-algo) [hash-algo sym-cipher-algo])
 
         embed-hmac? true ; Public keys are outside the AEAD ciphertext.
-        sck       (impl/as-symmetric-cipher-kit sym-cipher-algo)
+        sck       (impl/writer-sck sym-cipher-algo hash-algo)
         ba-iv     (impl/rand-ba impl/min-iv-len)
         ba-salt   (when password (impl/derive-ba-salt hash-algo ba-iv))
         pbkdf-nwf (if   password (pbkdf/pbkdf-nwf-parse pbkdf-algo pbkdf-nwf) 0)
