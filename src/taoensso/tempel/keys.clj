@@ -370,21 +370,21 @@
   (let [{:keys [key-id priority return] :or {return :keychain}} opts
         {:keys [keypair-creator] :as opts+} (core/get-opts+ opts)
 
+        generated? (keyword? x-keypair)
         keypair
-        (have [:instance? java.security.KeyPair]
-          (enc/cond
-            (keyword? x-keypair) ; key-algo
-            (let [kpc (force (have keypair-creator))]
-              (kpc x-keypair))
+        (cond
+          generated? ((force (have keypair-creator)) x-keypair)
+          (map? x-keypair)
+          (let [{:keys [key-algo key-prv key-pub]} x-keypair]
+            (java.security.KeyPair.
+              (if (chainkey? key-pub) (.-key-cnt ^ChainKey key-pub) (when key-pub (impl/as-key-pub key-algo nil key-pub)))
+              (if (chainkey? key-prv) (.-key-cnt ^ChainKey key-prv) (when key-prv (impl/as-key-prv key-algo nil key-prv)))))
+          :else x-keypair)
 
-            (map? x-keypair) ; mkc-entry
-            (let [{:keys [key-algo key-prv key-pub]} x-keypair]
-              (java.security.KeyPair.
-                (if (chainkey? key-pub) (.-key-cnt ^ChainKey key-pub) (when key-pub (impl/as-key-pub key-algo nil key-pub)))
-                (if (chainkey? key-prv) (.-key-cnt ^ChainKey key-prv) (when key-prv (impl/as-key-prv key-algo nil key-prv)))))
-            x-keypair))
-
-        {:keys [key-algo key-prv key-pub]} (impl/keypair-info keypair)
+        {:keys [key-algo key-prv key-pub]} (impl/keypair-info (have [:instance? java.security.KeyPair] keypair))
+        _ (when (and generated? (not (and key-prv key-pub (impl/key-algo= x-keypair key-algo))))
+            (truss/ex-info! (str "`:keypair-creator` didn't return a complete `" x-keypair "` keypair")
+              {:key-algo {:requested x-keypair, :returned key-algo}}))
 
         key-id (have string? (or key-id (mkc-next-key-id @keychain)))
         kc1 keychain

@@ -316,6 +316,10 @@
         (is (not= kc    keychain))
         (is (= "x" (:key-id (add-key kc key {:key-id "x", :return :map}))) "Given key id")]))
 
+   (is (throws? :ex-info "didn't return a complete"
+         (keys/keychain {:only? true, :asymmetric-keypairs [:dh-1024], :keypair-creator (constantly (impl/keypair-create :rsa-1024))}))
+     "Creator must return the requested key algo")
+
    (is (keys/keychain? (keys/keychain)))
    (is (= (kci (keys/keychain {:empty? true}))                                             {:secret? false}))
    (is (= (kci (keys/keychain {:symmetric-keys nil, :asymmetric-keypairs nil}))            {:secret? false}))
