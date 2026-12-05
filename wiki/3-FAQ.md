@@ -66,12 +66,7 @@ Yes, for Tempel's **password stretching**. Tempel uses passwords to encrypt data
  :pbkdf-nwf  16} ; N=2^17, r=8, p=1 (about 128 MiB per derivation)
 ```
 
-For PBKDF2-HMAC-SHA-256, OWASP recommends at least 600,000 iterations:
-
-```clojure
-{:pbkdf-algo :pbkdf2-hmac-sha-256-v1
- :pbkdf-nwf  586} ; ~600k iterations
-```
+For PBKDF2-HMAC-SHA-256 (used without the scrypt dependency), OWASP recommends at least 600,000 iterations. Tempel's default (`:ref-100-msecs`) uses 693,248.
 
 These match the linked work-factor recommendations as of September 2026. The `:ref-*-msecs` presets describe approximate runtimes on reference hardware, not OWASP requirements.
 

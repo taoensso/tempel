@@ -149,7 +149,7 @@ admin-public-keychain
 ;; Note that because of the high value of this admin account (it'll have access
 ;; to all other user data), we've chosen to override (increase) the default
 ;; password-stretching work factor (`:pbkdf-nwf`) from the `*config*` default
-;; of ~100 msecs to ~2000 msecs.
+;; of ~100 msecs to ~2000 msecs (reference timings).
 
 ;; This just means that we want it to take about 2 seconds to transform a
 ;; password to a key. The longer this takes, the more difficult/expensive it'll

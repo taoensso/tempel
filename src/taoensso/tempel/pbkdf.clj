@@ -130,7 +130,7 @@
 (deftype PBKDFKit-pbkdf2-hmac-sha-256-v1 []
   IPBKDFKit
   (pbkdf-kit-kid      [_] :pbkdf2-hmac-sha-256-v1) ; Version 1
-  (pbkdf-kit-ref-nwfs [_] {:rmin 0, :r10 6, :r50 28, :r100 55, :r200 111, :r500 277, :r1000 554, :r2000 1108, :r5000 2771, :rmax 11075})
+  (pbkdf-kit-ref-nwfs [_] {:rmin 0, :r10 69, :r50 344, :r100 677, :r200 1353, :r500 3407, :r1000 6794, :r2000 13528, :r5000 33721, :rmax 65535})
   (pbkdf-kit-nwf->rwf [_ nwf] (* 1024 (long nwf)))
   (pbkdf-kit-derive-ba-key [_ key-len ?ba-salt password rwf]
     (pbkdf-pbkdf2 :hmac-sha-256 key-len ?ba-salt (bytes/as-ca password) rwf)))
@@ -261,7 +261,7 @@
   (let [msecs-targets [10 50 100 200 500 1000 2000 5000 20000]]
     [(pbkdf-nwf-estimate :scrypt-r8p1-v1         [2 2] msecs-targets)
      (pbkdf-nwf-estimate :sha-512-v1-deprecated  [2 2] msecs-targets)
-     (pbkdf-nwf-estimate :pbkdf2-hmac-sha-256-v1 [2 2] msecs-targets)])
+     (pbkdf-nwf-estimate :pbkdf2-hmac-sha-256-v1 [2 2] (pop msecs-targets))]) ; 20000 msecs > ushort nwf
 
   ;; Times from 2020 8-core MBP M1 2020 w/ 16GB memory
   {:scrypt-r8p1-v1
@@ -286,16 +286,17 @@
     {:nwf 8013,  :actual-msecs 5002,  :error {:msecs  2, :perc  0, :status :good}}
     {:nwf 31982, :actual-msecs 20004, :error {:msecs  4, :perc  0, :status :good}}]
 
+   ;; Re-measured 2026-12 (Tempel v1.3): M1 MBP w/ 16GB memory, Corretto 25.0.5
+   ;; (hardware SHA-256, ~10x faster than before). Medians of 5 runs:
    :pbkdf2-hmac-sha-256-v1
-   [{:nwf 6,     :actual-msecs 11,    :error {:msecs  1, :perc 9, :status :good}}
-    {:nwf 28,    :actual-msecs 51,    :error {:msecs  1, :perc 2, :status :good}}
-    {:nwf 55,    :actual-msecs 100,   :error {:msecs  0, :perc 0, :status :good}}
-    {:nwf 111,   :actual-msecs 202,   :error {:msecs  2, :perc 1, :status :good}}
-    {:nwf 277,   :actual-msecs 501,   :error {:msecs  1, :perc 0, :status :good}}
-    {:nwf 554,   :actual-msecs 1001,  :error {:msecs  1, :perc 0, :status :good}}
-    {:nwf 1108,  :actual-msecs 2003,  :error {:msecs  3, :perc 0, :status :good}}
-    {:nwf 2771,  :actual-msecs 5008,  :error {:msecs  8, :perc 0, :status :good}}
-    {:nwf 11075, :actual-msecs 19999, :error {:msecs -1, :perc 0, :status :good}}]})
+   [{:nwf 69,    :actual-msecs 10}
+    {:nwf 344,   :actual-msecs 51}
+    {:nwf 677,   :actual-msecs 103}
+    {:nwf 1353,  :actual-msecs 201}
+    {:nwf 3407,  :actual-msecs 506}
+    {:nwf 6794,  :actual-msecs 1000}
+    {:nwf 13528, :actual-msecs 2012}
+    {:nwf 33721, :actual-msecs 5074}]})
 
 (defn pbkdf-nwf-parse
   "Given a PBKDF normalized work factor `nwf`:

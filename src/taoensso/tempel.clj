@@ -218,10 +218,16 @@
       More effort means more resistance to brute-force attacks, but also more time
       and resources spent during normal operation.
 
-      The `:ref-<num>-msecs` keywords take approximately the described amount of
-      time on a 2020 M1 Macbook Pro. See `pbkdf-nwf-estimate`.
+      The `:ref-<num>-msecs` keywords take ~the described time on a 2020 M1
+      MacBook Pro on a JVM with hardware SHA-256 (Java 21+ there), and PBKDF2
+      ~10x longer on JVMs without it (e.g. Java 17 on Apple Silicon). Tempel
+      raises these presets over time, so new writes may cost more after an
+      upgrade. Numeric values pin the cost but are algorithm-specific (PBKDF2:
+      iterations = 1024 x nwf, scrypt: N = 2^(nwf+1)), so set `:pbkdf-algo`
+      explicitly with them. See `pbkdf-nwf-estimate`.
 
-      Default: `:ref-100-msecs`, a reasonable value for many logins.
+      Default: `:ref-100-msecs`, reasonable for many logins (PBKDF2: 693,248
+      iterations, above OWASP's minimum of 600,000; scrypt: N=2^15, r=8, p=1).
 
     `:pbkdf-nwf-max` (relevant only when decrypting with a password)
       ∈ #{:ref-10-msecs :ref-50-msecs :ref-100-msecs :ref-200-msecs :ref-500-msecs
