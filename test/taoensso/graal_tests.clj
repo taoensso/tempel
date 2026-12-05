@@ -31,5 +31,5 @@
   (when (pq?)
     (round-trip :ml-kem-768        :ml-dsa-65)
     (round-trip :ml-kem-1024       :ml-dsa-87)
-    (round-trip :ml-kem-768-x25519 :ml-dsa-65))
+    (round-trip :ml-kem-768-x25519 :ml-dsa-65-ed25519))
   (shutdown-agents))

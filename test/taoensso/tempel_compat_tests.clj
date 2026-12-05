@@ -78,9 +78,10 @@
 
 (deftest read-independent-signed-with-2-keypairs-envelope
   ;; Node.js built-in crypto, see `fixtures/signed-with-2-keypairs.mjs`
-  (doseq [[file kem sig pq?] [["signed-with-2-keypairs.edn"         :x25519      :ed25519   false]
-                              ["signed-with-2-keypairs-pq.edn"      :ml-kem-768  :ml-dsa-65 true]
-                              ["signed-with-2-keypairs-pq-1024.edn" :ml-kem-1024 :ml-dsa-87 true]]
+  (doseq [[file kem sig pq?] [["signed-with-2-keypairs.edn"           :x25519            :ed25519           false]
+                              ["signed-with-2-keypairs-pq.edn"        :ml-kem-768        :ml-dsa-65         true]
+                              ["signed-with-2-keypairs-pq-1024.edn"   :ml-kem-1024       :ml-dsa-87         true]
+                              ["signed-with-2-keypairs-pq-hybrid.edn" :ml-kem-768-x25519 :ml-dsa-65-ed25519 true]]
           :when (or (not pq?) (pq-jvm?))]
     (let [field (fixture-bytes file)
           kc    (fn [key-id algo prv pub]

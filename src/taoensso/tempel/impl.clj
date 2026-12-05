@@ -31,11 +31,11 @@
 ;; ✓ hash-algo        - #{:md5 :sha-1 :sha-256 :sha-512}
 ;; ✓ sym-cipher-algo  - #{:aes-gcm :aes-cbc :chacha20-poly1305}
 ;; ✓ asym-cipher-algo - #{:rsa-oaep-sha-256-mgf1 :ecies-x25519-v1 :ml-kem-<n>-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1}
-;; ✓ sig-algo         - #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}
+;; ✓ sig-algo         - #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n> :ml-dsa-65-ed25519}
 ;;
 ;; ✓ ka-algo          - #{:dh :ecdh :xdh}
 ;; ✓ kf-algo          - #{:rsa :dh :ec :xdh :eddsa :ml-kem :ml-dsa}
-;; ✓ key-algo         - #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n> :symmetric}
+;; ✓ key-algo         - #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n> :ml-dsa-65-ed25519 :symmetric}
 ;; ✓ key-type         - #{:sym :pub :prv}
 ;; ✓ key-capability   - #{:ka :sig :sym-cipher :asym-cipher}
 
@@ -453,15 +453,15 @@
        :dh  :dh-<nbits>
        :ec  :ec-<curve>
        :x25519 :ed25519
-       :ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87}}))
+       :ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87 :ml-dsa-65-ed25519}}))
 
 (defn key-algo-info
-  "Returns ?{:keys [kf-algo ka-algo sig-algo cipher-algo, asymmetric? symmetric? wild? pq-level hybrid-kem?]}.
+  "Returns ?{:keys [kf-algo ka-algo sig-algo cipher-algo, asymmetric? symmetric? wild? pq-level hybrid?]}.
 
   Capabilities exist iff {:keys [ka-algo sig-algo sym-cipher-algo asym-cipher-algo]} do.
   These specify the default algo for each corresponding capability.
   `pq-level` exists only for post-quantum algos (NIST security category).
-  `hybrid-kem?` marks ML-KEM combined with a classical KEM (same `kf-algo` family)."
+  `hybrid?` marks a PQ algo combined with a classical one (same `kf-algo` family)."
   [key-algo]
   (case key-algo
     :symmetric {:symmetric?  true, :sym-cipher-algo :aes-gcm-128-v1}
@@ -504,10 +504,12 @@
     :ml-kem-768  {:kf-algo :ml-kem, :asymmetric? true, :pq-level 3, :asym-cipher-algo :ml-kem-768-aes-kw-v1}
     :ml-kem-1024 {:kf-algo :ml-kem, :asymmetric? true, :pq-level 5, :asym-cipher-algo :ml-kem-1024-aes-kw-v1}
     :ml-kem-768-x25519
-    {:kf-algo :ml-kem, :asymmetric? true, :pq-level 3, :hybrid-kem? true, :asym-cipher-algo :ml-kem-768-x25519-aes-kw-v1}
+    {:kf-algo :ml-kem, :asymmetric? true, :pq-level 3, :hybrid? true, :asym-cipher-algo :ml-kem-768-x25519-aes-kw-v1}
 
     :ml-dsa-65   {:kf-algo :ml-dsa, :asymmetric? true, :pq-level 3, :sig-algo :ml-dsa-65}
     :ml-dsa-87   {:kf-algo :ml-dsa, :asymmetric? true, :pq-level 5, :sig-algo :ml-dsa-87}
+    :ml-dsa-65-ed25519
+    {:kf-algo :ml-dsa, :asymmetric? true, :pq-level 3, :hybrid? true, :sig-algo :ml-dsa-65-ed25519}
 
     #_(key-algo-unknown! key-algo)
     nil))
@@ -535,7 +537,7 @@
            (case need
              :symmetric?       (truss/ex-info! "Unexpected key algorithm: need symmetric type"            {:key-algo         key-algo, :type {:actual :asymmetric, :expected :symmetric}})
              :asymmetric?      (truss/ex-info! "Unexpected key algorithm: need asymmetric type"           {:key-algo         key-algo, :type {:actual :symmetric,  :expected :asymmetric}})
-             :sig-algo         (truss/ex-info! "Unexpected key algorithm: need signature support"         {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :ec-<curve> :ed25519 :ml-dsa-<n>}}})
+             :sig-algo         (truss/ex-info! "Unexpected key algorithm: need signature support"         {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :ec-<curve> :ed25519 :ml-dsa-<n> :ml-dsa-65-ed25519}}})
              :ka-algo          (truss/ex-info! "Unexpected key algorithm: need key agreement support"     {:key-algo {:given key-algo, :expected #{:dh-<nbits>  :ec-<curve> :x25519}}})
              :asym-cipher-algo (truss/ex-info! "Unexpected key algorithm: need asymmetric cipher support" {:key-algo {:given key-algo, :expected #{:rsa-<nbits> :x25519 :ml-kem-<n> :ml-kem-768-x25519}}})
              (do               (truss/ex-info! "Unexpected key algorithm: doesn't meet need"              {:key-algo         key-algo, :need need})))))
@@ -564,12 +566,12 @@
 ;;;; Post-quantum keys
 
 (defn- pq-pset
-  "Returns JCA parameter set name, for a hybrid KEM that of its ML-KEM component."
+  "Returns JCA parameter set name, for a hybrid that of its PQ component."
   ^String [key-algo]
   (case key-algo
     (:ml-kem-768 :ml-kem-768-x25519) "ML-KEM-768"
     :ml-kem-1024 "ML-KEM-1024"
-    :ml-dsa-65   "ML-DSA-65"
+    (:ml-dsa-65  :ml-dsa-65-ed25519) "ML-DSA-65"
     :ml-dsa-87   "ML-DSA-87"))
 
 (defn ml-kem?
@@ -581,11 +583,13 @@
       :ml-kem-768-aes-kw-v1 :ml-kem-1024-aes-kw-v1 :ml-kem-768-x25519-aes-kw-v1}
     x))
 
-(defn hybrid-kem? "Returns true iff given `key-algo` is a hybrid KEM."
-  [key-algo] (boolean (get (key-algo-info key-algo) :hybrid-kem?)))
+(defn hybrid? "Returns true iff given `key-algo` is a hybrid."
+  [key-algo] (boolean (get (key-algo-info key-algo) :hybrid?)))
 
-(defn ml-dsa? "Returns true iff given `key-algo` or `sig-algo` is ML-DSA."
-  [x] (contains? #{:ml-dsa-65 :ml-dsa-87} x))
+(defn ml-dsa?
+  "Returns true iff given `key-algo` or `sig-algo` is ML-DSA,
+  incl. hybrid (`:ml-dsa-65-ed25519`)."
+  [x] (contains? #{:ml-dsa-65 :ml-dsa-87 :ml-dsa-65-ed25519} x))
 
 (defn ml-kem-backup?
   "Returns true iff `backup-key-algo` is ML-KEM and may protect another copy
@@ -599,7 +603,7 @@
         (and
           (>= (long (get (key-algo-info backup-key-algo)   :pq-level))
               (long (get (key-algo-info ?primary-key-algo) :pq-level)))
-          (or (hybrid-kem? backup-key-algo) (not (hybrid-kem? ?primary-key-algo))))))))
+          (or (hybrid? backup-key-algo) (not (hybrid? ?primary-key-algo))))))))
 
 (def ^:private pq-jvm-remedy "Upgrade the JDK (OpenJDK 17.0.21+, 21.0.13+, 25.0.4+, or 27+).")
 
@@ -672,12 +676,24 @@
             (catch java.security.spec.InvalidKeySpecException _ nil)))
         algos))))
 
-;; Hybrid `:ml-kem-768-x25519` keys hold 2 dedicated JCA keys (never reused
-;; elsewhere). For encodings see `df/reference-data-formats`.
+;; Hybrid keys (`:ml-kem-768-x25519`, `:ml-dsa-65-ed25519`) hold 2 dedicated JCA
+;; keys (never reused elsewhere). For encodings see `df/reference-data-formats`.
 
 (let [hex #(.parseHex (java.util.HexFormat/of) %)]
   (def ^:private ^bytes spki-ml-kem-768 (hex "308204b2300b0609608648016503040402038204a100")) ; + 1184 bytes
-  (def ^:private ^bytes spki-x25519     (hex "302a300506032b656e032100")))                   ; +   32 bytes
+  (def ^:private ^bytes spki-x25519     (hex "302a300506032b656e032100"))                    ; +   32 bytes
+  (def ^:private ^bytes spki-ml-dsa-65  (hex "308207b2300b0609608648016503040312038207a100")) ; + 1952 bytes
+  (def ^:private ^bytes spki-ed25519    (hex "302a300506032b6570032100")))                   ; +   32 bytes
+
+(def ^:private hybrids
+  "{<key-algo> {:keys [name pq cl spki-pq len-pq spki-cl]}}: name, PQ and
+  classical component key algos, their SPKI prefixes, PQ raw public key length
+  (classical: 32)."
+  {:ml-kem-768-x25519 {:name "ML-KEM-768-X25519", :pq :ml-kem-768, :cl :x25519,  :spki-pq spki-ml-kem-768, :len-pq 1184, :spki-cl spki-x25519}
+   :ml-dsa-65-ed25519 {:name "ML-DSA-65-Ed25519", :pq :ml-dsa-65,  :cl :ed25519, :spki-pq spki-ml-dsa-65,  :len-pq 1952, :spki-cl spki-ed25519}})
+
+(defn hybrid-label "Returns UTF-8 \"Tempel <name> v1\" byte[] for given hybrid `key-algo`."
+  ^bytes [key-algo] (as-ba (str "Tempel " (get-in hybrids [key-algo :name]) " v1")))
 
 (defn- spki-raw
   "Returns raw public key byte[] from DER SubjectPublicKeyInfo with given prefix, or throws."
@@ -686,6 +702,15 @@
     (if (and spki (== (alength spki) (+ n len)) (java.util.Arrays/equals spki 0 n prefix 0 n))
       (java.util.Arrays/copyOfRange spki n (+ n len))
       (truss/ex-info! "Unexpected public key encoding" {:length (when spki (alength spki))}))))
+
+(defn- hybrid-prv-encoded
+  "Returns ?Tempel byte[] `[$ PQ PKCS#8][$ classical PKCS#8]`."
+  ^bytes [^java.security.PrivateKey pq ^java.security.PrivateKey cl]
+  (when-let [ba-pq (.getEncoded pq)]
+    (when-let [ba-cl (.getEncoded cl)]
+      (bytes/with-out [out] [8 ba-pq ba-cl]
+        (bytes/write-dynamic-ba out ba-pq)
+        (bytes/write-dynamic-ba out ba-cl)))))
 
 (deftype HybridKemPub [^java.security.PublicKey ml-kem ^java.security.PublicKey x25519]
   java.security.PublicKey
@@ -709,12 +734,7 @@
   java.security.PrivateKey
   (getAlgorithm [_] "ML-KEM-768-X25519")
   (getFormat    [_] "Tempel")
-  (getEncoded   [_]
-    (when-let [ba-ml-kem (.getEncoded ml-kem)]
-      (when-let [ba-x25519 (.getEncoded x25519)]
-        (bytes/with-out [out] [8 ba-ml-kem ba-x25519]
-          (bytes/write-dynamic-ba out ba-ml-kem)
-          (bytes/write-dynamic-ba out ba-x25519)))))
+  (getEncoded   [_] (hybrid-prv-encoded ml-kem x25519))
 
   Object
   (toString [_] "ML-KEM-768-X25519 private key") ; No secrets
@@ -724,13 +744,49 @@
       (= ml-kem (.-ml-kem ^HybridKemPrv o))
       (= x25519 (.-x25519 ^HybridKemPrv o)))))
 
+;; As `HybridKem*`, for `:ml-dsa-65-ed25519`
+(deftype HybridSigPub [^java.security.PublicKey ml-dsa ^java.security.PublicKey ed25519]
+  java.security.PublicKey
+  (getAlgorithm [_] "ML-DSA-65-Ed25519")
+  (getFormat    [_] "RAW")
+  (getEncoded   [_]
+    (bytes/ba-join
+      (spki-raw spki-ml-dsa-65 1952 (.getEncoded ml-dsa))
+      (spki-raw spki-ed25519   32   (.getEncoded ed25519))))
+
+  Object
+  (toString [_] "ML-DSA-65-Ed25519 public key")
+  (hashCode [this] (java.util.Arrays/hashCode (.getEncoded this))) ; Canonical, provider-independent
+  (equals   [this o]
+    (and (instance? HybridSigPub o)
+      (java.util.Arrays/equals (.getEncoded this) (.getEncoded ^HybridSigPub o)))))
+
+(deftype HybridSigPrv [^java.security.PrivateKey ml-dsa ^java.security.PrivateKey ed25519]
+  java.security.PrivateKey
+  (getAlgorithm [_] "ML-DSA-65-Ed25519")
+  (getFormat    [_] "Tempel")
+  (getEncoded   [_] (hybrid-prv-encoded ml-dsa ed25519))
+
+  Object
+  (toString [_] "ML-DSA-65-Ed25519 private key") ; No secrets
+  (hashCode [_] (hash [ml-dsa ed25519])) ; As components, like other JCA private keys
+  (equals   [_ o]
+    (and (instance? HybridSigPrv o)
+      (= ml-dsa  (.-ml-dsa  ^HybridSigPrv o))
+      (= ed25519 (.-ed25519 ^HybridSigPrv o)))))
+
 (defn- hybrid-keypair
   "Returns `java.security.KeyPair` with hybrid keys from given fresh component keypairs."
-  ^java.security.KeyPair [^java.security.KeyPair kp-ml-kem ^java.security.KeyPair kp-x25519]
-  (java.security.KeyPair.
-    (HybridKemPub. (.getPublic  kp-ml-kem) (.getPublic  kp-x25519))
-    (HybridKemPrv. (.getPrivate kp-ml-kem) (.getPrivate kp-x25519)
-      (spki-raw spki-x25519 32 (.getEncoded (.getPublic kp-x25519))))))
+  ^java.security.KeyPair [key-algo ^java.security.KeyPair kp-pq ^java.security.KeyPair kp-cl]
+  (let [pq-pub (.getPublic kp-pq), pq-prv (.getPrivate kp-pq)
+        cl-pub (.getPublic kp-cl), cl-prv (.getPrivate kp-cl)]
+    (case key-algo
+      :ml-kem-768-x25519
+      (java.security.KeyPair. (HybridKemPub. pq-pub cl-pub)
+        (HybridKemPrv. pq-prv cl-prv (spki-raw spki-x25519 32 (.getEncoded cl-pub))))
+
+      :ml-dsa-65-ed25519
+      (java.security.KeyPair. (HybridSigPub. pq-pub cl-pub) (HybridSigPrv. pq-prv cl-prv)))))
 
 ;;;;
 
@@ -764,7 +820,7 @@
   (defn- as-keypair-generator
     "Returns `java.security.KeyPairGenerator`, or throws.
     Takes `key-algo` ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-dsa-<n>},
-    or `:ml-kem-768-x25519` (for its ML-KEM component)."
+    or a hybrid (for its PQ component)."
     ^java.security.KeyPairGenerator [key-algo]
     (case key-algo
       ;; :rsa-1024  @kpg-rsa-1024_
@@ -784,28 +840,30 @@
       :x25519       (kpg-get "XDH"   java.security.spec.NamedParameterSpec/X25519)
       :ed25519      (kpg-get "EdDSA" java.security.spec.NamedParameterSpec/ED25519)
 
-      (:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87)
+      (:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87 :ml-dsa-65-ed25519)
       (pq-jca! key-algo (fn [pset] (kpg-get pset (java.security.spec.NamedParameterSpec. pset))))
 
       (truss/unexpected-arg! key-algo
-        {:expected #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
+        {:expected #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n> :ml-dsa-65-ed25519}
          :context  `as-keypair-generator}))))
 
 (defn ^:public keypair-create
   "Generates and returns a new `java.security.KeyPair` for given
   `key-algo` ∈ #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec-<curve> :x25519 :ed25519
-                 :ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87}.
+                 :ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519
+                 :ml-dsa-65 :ml-dsa-87 :ml-dsa-65-ed25519}.
 
   `:ml-kem-768-x25519` is a hybrid of ML-KEM-768 and X25519 (both freshly
-  generated), confidential while either holds.
+  generated), confidential while either holds. `:ml-dsa-65-ed25519` is a
+  hybrid of ML-DSA-65 and Ed25519 (likewise), unforgeable while either holds.
   ML-KEM and ML-DSA keys need JVM support, see `keychain`.
 
   Slow! Consider instead using `keypair-creator`."
   (^java.security.KeyPair [key-algo needs] (keypair-create (key-algo! key-algo needs)))
   (^java.security.KeyPair [key-algo      ]
    (let [kpg (as-keypair-generator key-algo)]
-     (if (hybrid-kem? key-algo)
-       (hybrid-keypair (.generateKeyPair kpg) (keypair-create :x25519))
+     (if (hybrid? key-algo)
+       (hybrid-keypair key-algo (.generateKeyPair kpg) (keypair-create (get-in hybrids [key-algo :cl])))
        (.generateKeyPair kpg)))))
 
 (defn ^:public keypair-creator
@@ -967,6 +1025,8 @@
   java.security.interfaces.EdECPublicKey  (-keypair-info [x] (assoc (keypair-info-named (.getParams x)) :key-pub x))
   HybridKemPrv (-keypair-info [x] {:key-algo :ml-kem-768-x25519, :key-prv x})
   HybridKemPub (-keypair-info [x] {:key-algo :ml-kem-768-x25519, :key-pub x})
+  HybridSigPrv (-keypair-info [x] {:key-algo :ml-dsa-65-ed25519, :key-prv x})
+  HybridSigPub (-keypair-info [x] {:key-algo :ml-dsa-65-ed25519, :key-pub x})
   java.security.KeyPair
   (-keypair-info [x]
     (let [{key-algo-prv :key-algo, :as info-prv} (-keypair-info (.getPrivate x))
@@ -1067,7 +1127,7 @@
   (defn- as-key-factory
     "Returns `java.security.KeyFactory`, or throws.
     Takes `key-algo` ∈ #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-dsa-<n>},
-    or `:ml-kem-768-x25519` (for its ML-KEM component)."
+    or a hybrid (for its PQ component)."
     ^java.security.KeyFactory
     [key-algo]
     (case key-algo
@@ -1076,11 +1136,11 @@
       (:ec :ec-secp256r1 :ec-secp384r1 :ec-secp521r1) (.get tl:kf-ec)
       :x25519                                         (.get tl:kf-xdh)
       :ed25519                                        (.get tl:kf-ed)
-      (:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87)
+      (:ml-kem-768 :ml-kem-1024 :ml-kem-768-x25519 :ml-dsa-65 :ml-dsa-87 :ml-dsa-65-ed25519)
       (pq-jca! key-algo (fn [pset] (java.security.KeyFactory/getInstance ^String pset)))
 
       (truss/unexpected-arg! key-algo
-        {:expected #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
+        {:expected #{:rsa :rsa-<nbits> :dh :dh-<nbits> :ec :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n> :ml-dsa-65-ed25519}
          :context  `as-key-factory}))))
 
 (defn- x25519-from-raw ^java.security.PublicKey [^bytes ba-raw]
@@ -1088,30 +1148,39 @@
     (java.security.spec.X509EncodedKeySpec. (bytes/ba-join spki-x25519 ba-raw))))
 
 (defn- decode-hybrid-pub
-  "Returns `HybridKemPub` from canonical byte[], see `df/reference-data-formats`."
-  [^java.security.KeyFactory kf-ml-kem ^bytes ba]
-  (when-not (== (alength ba) (+ 1184 32))
-    (truss/ex-info! "Unexpected ML-KEM-768-X25519 public key length" {:length (alength ba)}))
-  (HybridKemPub.
-    (.generatePublic kf-ml-kem
-      (java.security.spec.X509EncodedKeySpec. (bytes/ba-join spki-ml-kem-768 (java.util.Arrays/copyOf ba 1184))))
-    (x25519-from-raw (java.util.Arrays/copyOfRange ba 1184 (+ 1184 32)))))
+  "Returns hybrid public key from canonical byte[], see `df/reference-data-formats`."
+  [key-algo ^java.security.KeyFactory kf-pq ^bytes ba]
+  (let [{nm :name, :keys [cl spki-pq len-pq spki-cl]} (hybrids key-algo)
+        n (long len-pq)]
+    (when-not (== (alength ba) (+ n 32))
+      (truss/ex-info! (str "Unexpected " nm " public key length") {:length (alength ba)}))
+    (let [k-pq (.generatePublic kf-pq
+                 (java.security.spec.X509EncodedKeySpec. (bytes/ba-join spki-pq (java.util.Arrays/copyOf ba n))))
+          k-cl (.generatePublic (as-key-factory cl)
+                 (java.security.spec.X509EncodedKeySpec. (bytes/ba-join spki-cl (java.util.Arrays/copyOfRange ba n (+ n 32)))))]
+      (case key-algo
+        :ml-kem-768-x25519 (HybridKemPub. k-pq k-cl)
+        :ml-dsa-65-ed25519 (HybridSigPub. k-pq k-cl)))))
 
 (declare key-shared-create)
 (let [ba-base-point (doto (byte-array 32) (aset-byte 0 9))] ; u = 9
   (defn- decode-hybrid-prv
-    "Returns `HybridKemPrv` from Tempel byte[], see `df/reference-data-formats`."
-    [^java.security.KeyFactory kf-ml-kem ^bytes ba]
-    (bytes/with-in [in bais] ba
-      (let [decode #(.generatePrivate ^java.security.KeyFactory %1 (java.security.spec.PKCS8EncodedKeySpec. ^bytes %2))
-            ml-kem (decode kf-ml-kem                  (df/read-dynamic-ba in))
-            x25519 (decode (as-key-factory :x25519) (df/read-dynamic-ba in))]
-        (if (and (zero? (.available bais))
-              (= (keypair-algo ml-kem) :ml-kem-768)
-              (= (keypair-algo x25519) :x25519))
-          (HybridKemPrv. ml-kem x25519 ; Derive public key: X25519(k, 9)
-            (key-shared-create :xdh :x25519 x25519 (x25519-from-raw ba-base-point)))
-          (truss/ex-info! "Unexpected ML-KEM-768-X25519 private key encoding" {}))))))
+    "Returns hybrid private key from Tempel byte[], see `df/reference-data-formats`."
+    [key-algo ^java.security.KeyFactory kf-pq ^bytes ba]
+    (let [{nm :name, :keys [pq cl]} (hybrids key-algo)]
+      (bytes/with-in [in bais] ba
+        (let [decode #(.generatePrivate ^java.security.KeyFactory %1 (java.security.spec.PKCS8EncodedKeySpec. ^bytes %2))
+              k-pq   (decode kf-pq               (df/read-dynamic-ba in))
+              k-cl   (decode (as-key-factory cl) (df/read-dynamic-ba in))]
+          (if (and (zero? (.available bais))
+                (= (keypair-algo k-pq) pq)
+                (= (keypair-algo k-cl) cl))
+            (case key-algo
+              :ml-kem-768-x25519
+              (HybridKemPrv. k-pq k-cl ; Derive public key: X25519(k, 9)
+                (key-shared-create :xdh :x25519 k-cl (x25519-from-raw ba-base-point)))
+              :ml-dsa-65-ed25519 (HybridSigPrv. k-pq k-cl))
+            (truss/ex-info! (str "Unexpected " nm " private key encoding") {})))))))
 
 (let [decode-prv (fn [^java.security.KeyFactory kf ba-prv] (.generatePrivate kf (java.security.spec.PKCS8EncodedKeySpec. ba-prv)))
       decode-pub (fn [^java.security.KeyFactory kf ba-pub] (.generatePublic  kf (java.security.spec.X509EncodedKeySpec.  ba-pub)))]
@@ -1146,11 +1215,11 @@
 
             (enc/bytes? x-key)
             (let [kf      (as-key-factory ?key-algo)
-                  hybrid? (hybrid-kem? ?key-algo)]
+                  hybrid? (hybrid? ?key-algo)]
               (try
                 (if private?
-                  (if hybrid? (decode-hybrid-prv kf x-key) (decode-prv kf x-key))
-                  (if hybrid? (decode-hybrid-pub kf x-key) (decode-pub kf x-key)))
+                  (if hybrid? (decode-hybrid-prv ?key-algo kf x-key) (decode-prv kf x-key))
+                  (if hybrid? (decode-hybrid-pub ?key-algo kf x-key) (decode-pub kf x-key)))
                 (catch Throwable t
                   (fail! t {:error :decode-failure}))))
 
@@ -1368,7 +1437,7 @@
       (when-not (== (alength ba-key0) 32)
         (truss/ex-info! "ML-KEM cipher only wraps 32-byte keys" {:length (alength ba-key0)}))
       (let [[ba-ss ^bytes ba-enc]
-            (if (hybrid-kem? key-algo)
+            (if (hybrid? key-algo)
               (hybrid-encapsulate key-pub)
               (kem-encapsulate    key-algo key-pub))]
         (when-not (== (alength ba-enc) (long n-enc))
@@ -1381,7 +1450,7 @@
       (ml-kem-wrap-len! key-algo ba-wrapped)
       (let [ba-enc (java.util.Arrays/copyOfRange ba-wrapped 0 (int n-enc))
             ba-ss
-            (if (hybrid-kem? key-algo)
+            (if (hybrid? key-algo)
               (hybrid-decapsulate key-prv ba-enc)
               (kem-decapsulate    key-algo key-prv ba-enc))]
         (aes-kw javax.crypto.Cipher/DECRYPT_MODE (kek ba-info ba-ss)
@@ -1560,18 +1629,46 @@
       nil)
     (.update sig ^bytes ba-content)))
 
+;; Hybrid `:ml-dsa-65-ed25519` signature: ML-DSA-65 (3309 bytes) || Ed25519 (64 bytes)
+;; signatures, each over UTF-8 "Tempel ML-DSA-65-Ed25519 v1" || content. Both must verify.
+(let [ba-label (hybrid-label :ml-dsa-65-ed25519)
+      sigs     (fn [] [(pq-jca! :ml-dsa-65-ed25519 (fn [pset] (java.security.Signature/getInstance ^String pset))) ; Pure, empty context
+                       (as-signature :ed25519)])
+      update!  (fn [^java.security.Signature sig ^bytes ba-content] (.update sig ^bytes ba-label) (.update sig ba-content) sig)]
+
+  (defn- hybrid-sign ^bytes [^HybridSigPrv key-prv ba-content]
+    (let [[s-ml-dsa s-ed25519] (sigs)
+          sign (fn [^java.security.Signature sig ^java.security.PrivateKey key]
+                 (.initSign sig key (srng))
+                 (.sign ^java.security.Signature (update! sig ba-content)))]
+      (bytes/ba-join
+        (sign s-ml-dsa  (.-ml-dsa  key-prv))
+        (sign s-ed25519 (.-ed25519 key-prv)))))
+
+  (defn- hybrid-verify [^HybridSigPub key-pub ba-content ^bytes ba-sig]
+    (let [[s-ml-dsa s-ed25519] (sigs)
+          verify (fn [^java.security.Signature sig ^java.security.PublicKey key from to]
+                   (.initVerify sig key)
+                   (.verify ^java.security.Signature (update! sig ba-content)
+                     (java.util.Arrays/copyOfRange ba-sig (int from) (int to))))]
+      (and (== (alength ba-sig) (+ 3309 64))
+        (verify s-ml-dsa  (.-ml-dsa  key-pub) 0    3309)
+        (verify s-ed25519 (.-ed25519 key-pub) 3309 (+ 3309 64))))))
+
 (defn signature-create
   "Returns the signature created by signing the given content with the
   given private key.
 
-  Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}."
+  Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>
+                       :ml-dsa-65-ed25519}."
   ^bytes [sig-algo key-algo signer-key-prv ba-content]
-  (let [sig            (as-signature sig-algo)
-        signer-key-prv (as-key-prv key-algo [:asymmetric? :sig-algo] signer-key-prv)]
-
-    (.initSign       sig signer-key-prv (srng))
-    (signature-update sig sig-algo ba-content)
-    (.sign           sig)))
+  (let [signer-key-prv (as-key-prv key-algo [:asymmetric? :sig-algo] signer-key-prv)]
+    (if (identical? sig-algo :ml-dsa-65-ed25519)
+      (hybrid-sign signer-key-prv ba-content)
+      (let [sig (as-signature sig-algo)]
+        (.initSign       sig signer-key-prv (srng))
+        (signature-update sig sig-algo ba-content)
+        (.sign           sig)))))
 
 (defn signature-verify
   "Returns true iff the given signature was created by signing the given
@@ -1579,14 +1676,16 @@
 
     I.e. verifies if the keypair owner signed this content.
 
-    Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>}."
+    Takes `sig-algo` ∈ #{:sha-<nbits>-rsa :sha-<nbits>-rsa-pss :sha-<nbits>-ecdsa :ed25519 :ml-dsa-<n>
+                         :ml-dsa-65-ed25519}."
   [sig-algo key-algo signer-key-pub ba-content ba-signature]
-  (let [sig            (as-signature sig-algo)
-        signer-key-pub (as-key-pub   key-algo [:asymmetric? :sig-algo] signer-key-pub)]
-
-    (.initVerify      sig signer-key-pub)
-    (signature-update sig sig-algo ba-content)
-    (.verify          sig ^bytes ba-signature)))
+  (let [signer-key-pub (as-key-pub key-algo [:asymmetric? :sig-algo] signer-key-pub)]
+    (if (identical? sig-algo :ml-dsa-65-ed25519)
+      (hybrid-verify signer-key-pub ba-content ba-signature)
+      (let [sig (as-signature sig-algo)]
+        (.initVerify      sig signer-key-pub)
+        (signature-update sig sig-algo ba-content)
+        (.verify          sig ^bytes ba-signature)))))
 
 ;;;; Derived keys, etc.
 

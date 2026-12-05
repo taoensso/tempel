@@ -101,7 +101,8 @@
              7 :sha-512-rsa-pss
              8 :ed25519
              9 :ml-dsa-65
-             10 :ml-dsa-87})
+             10 :ml-dsa-87
+             11 :ml-dsa-65-ed25519})
 
           ;; Read both SHA-256 ECDSA ids, but always write v1.2's id
           ;; (inverted map would otherwise choose arbitrarily)
@@ -133,7 +134,8 @@
              16 :ml-dsa-65
              17 :ml-kem-1024
              18 :ml-dsa-87
-             19 :ml-kem-768-x25519})
+             19 :ml-kem-768-x25519
+             20 :ml-dsa-65-ed25519})
 
           (+entries :key-type
             {0 nil ; For removed ckey entries
@@ -289,6 +291,11 @@
      :main [1 hash-algo] [1 ka-algo] [1 sym-cipher-algo] [$ ba-iv] [$ ba-ecnt] [$ ?ba-ekey1b]
      :end  [1 resv] [$ ?ba-ehmac] [1 resv]]
 
+    ;; ML-DSA-<n> (incl. hybrid): hash-algo sha-512. Hybrid `:ml-dsa-65-ed25519` sig:
+    ;;   ML-DSA-65 sig (3309 bytes) || Ed25519 sig (64 bytes), each over UTF-8
+    ;;   "Tempel ML-DSA-65-Ed25519 v1" || signed bytes. Valid iff both verify.
+    ;;   Tempel's own construction, not composite ML-DSA (RFC 10073), which needs
+    ;;   an ML-DSA context string that the JDK doesn't support.
     :signed-v1
     [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [1 key-algo] [$ ?key-id] [$ba-cnt]
      :main [1 hash-algo] [1 sig-algo] [$ ba-sig]
@@ -314,11 +321,13 @@
     ;;     recomputed by readers, never stored), header (all bytes before ba-ecnt's
     ;;     length prefix), ba-cnt.
     ;;     ML-DSA-<n> prepends the UTF-8 bytes "Tempel ML-DSA-<n> v1" before signing.
+    ;;     `:ml-dsa-65-ed25519`: see `:signed-v1`.
     ;;   - Key fingerprint (fp): 64-byte SHA-512 of DER SubjectPublicKeyInfo. EC keys
     ;;     always use RFC 5480 named curve SPKI with uncompressed point
-    ;;     (0x04 || X || Y, each coordinate fixed-width big-endian). `:ml-kem-768-x25519`
-    ;;     instead uses UTF-8 "Tempel ML-KEM-768-X25519 v1" || public key-cnt (unlike SPKI,
-    ;;     can't begin with 0x30). Readers check fps against their own or trusted keys.
+    ;;     (0x04 || X || Y, each coordinate fixed-width big-endian). Hybrids instead use
+    ;;     UTF-8 "Tempel <name> v1" || public key-cnt, e.g. "Tempel ML-KEM-768-X25519 v1",
+    ;;     "Tempel ML-DSA-65-Ed25519 v1" (unlike SPKI, can't begin with 0x30). Readers
+    ;;     check fps against their own or trusted keys.
     :encrypted-signed-with-2-keypairs-v1
     [:public-data [3 head] [1 env] [$ ?ba-flags] [$ ?ba-aad] [1 key-algo] [$ ?receiver-key-id]
      :main
@@ -336,10 +345,13 @@
      [$ ba-iv] [$ ba-ecnt] [1 resv] [$ ba-ekey] [$ ?ba-ekey1b]
      :end [1 resv] [$ ?ba-hmac] [1 resv]]
 
-    ;; key-cnt: symmetric key, X.509 SubjectPublicKeyInfo, or PKCS#8. Except hybrid
-    ;; `:ml-kem-768-x25519` (as composite ML-KEM public key, Tempel private key):
+    ;; key-cnt: symmetric key, X.509 SubjectPublicKeyInfo, or PKCS#8. Except hybrids
+    ;; (raw public keys, Tempel private key). `:ml-kem-768-x25519` (as composite ML-KEM):
     ;;   :pub raw ML-KEM-768 encapsulation key (1184 bytes) || raw X25519 public key (32 bytes)
     ;;   :prv [$ ML-KEM-768 PKCS#8] [$ X25519 PKCS#8] (X25519 public key derived on decode)
+    ;; `:ml-dsa-65-ed25519`:
+    ;;   :pub raw ML-DSA-65 public key (1952 bytes) || raw Ed25519 public key (32 bytes)
+    ;;   :prv [$ ML-DSA-65 PKCS#8] [$ Ed25519 PKCS#8]
     :keychain-<part>-v1 ; <part> ∈ #{prv pub}
     [:public-data [3 head] [1 env] [$ ?ba-flags] [1 resv] [2 n-entries] [1 resv]
      :rest
