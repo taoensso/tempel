@@ -80,6 +80,7 @@
            (pbkdf/pbkdf-nwf-parse algo :ref-5000-msecs)
            (pbkdf/pbkdf-nwf-parse algo :ref-max))))
   [(is (=  (pbkdf/pbkdf-nwf-parse :scrypt-r8p1-v1 :ref-100-msecs) 14))
+   (is (>= (* 1024 (pbkdf/pbkdf-nwf-parse :pbkdf2-hmac-sha-256-v1 (:pbkdf-nwf tempel/default-config))) 600000) "Default meets OWASP's PBKDF2 minimum")
    (is (=  (pbkdf/pbkdf-nwf-parse :scrypt-r8p1-v1 12)             12))
    (is (-> (pbkdf/pbkdf-nwf-parse :scrypt-r8p1-v1 (inc bytes/range-ushort)) throws?))
    (is (throws? :ex-info "work factor >= 1" (pbkdf/pbkdf :sha-512-v1-deprecated 32 (as-ba "salt") "pwd" 0))
@@ -703,10 +704,11 @@
 
 (deftest _core-roundtrips
   [(testing "Encryption with password"
-     (let [enc (fn [ba-cnt pwd opts] (tempel/encrypt-with-password ba-cnt pwd (merge {}               opts)))
+     (let [enc (fn [ba-cnt pwd opts] (tempel/encrypt-with-password ba-cnt pwd (merge {:pbkdf-nwf 1}    opts))) ; Fast PBKDF
            dec (fn [ba-enc pwd opts] (tempel/decrypt-with-password ba-enc pwd (merge {:return :_test} opts)))]
 
-       [(is= (dec (enc ba-cnt "pwd" {              })  "pwd" {               }) {:cnt "cnt"            } "-AKM, -AAD")
+       [(is= (dec (tempel/encrypt-with-password ba-cnt "pwd" {}) "pwd" {}) {:cnt "cnt"} "Default work factor")
+        (is= (dec (enc ba-cnt "pwd" {              })  "pwd" {               }) {:cnt "cnt"            } "-AKM, -AAD")
         (is= (dec (enc ba-cnt "pwd" {:ba-akm ba-akm})  "pwd" {:ba-akm ba-akm }) {:cnt "cnt"            } "+AKM, -AAD")
         (is= (dec (enc ba-cnt "pwd" {:ba-aad ba-aad})  "pwd" {               }) {:cnt "cnt", :aad "aad"} "-AKM, +AAD")
         (is= (dec (enc ba-cnt "pwd" {:ba-aad ba-aad
@@ -723,8 +725,7 @@
         (is= (dec (enc ba-cnt "pwd" {:backup-key master-kc               })  nil  {:backup-key master-kc}) {:cnt "cnt"} "+Backup, use backup,  -AKM, -AAD")
         (is= (dec (enc ba-cnt "pwd" {:backup-key master-kc :ba-akm ba-akm})  nil  {:backup-key master-kc}) {:cnt "cnt"} "+Backup, use backup,  +AKM, -AAD")
 
-        (binding [tempel/*config* (merge tempel/*config* {:pbkdf-nwf :ref-10-msecs})]
-          (is (:passed? (combinatorial-roundtrip-tests! "roundtrip with password" :rand-bytes enc dec "pwd" "pwd" "!pwd"))))]))
+        (is (:passed? (combinatorial-roundtrip-tests! "roundtrip with password" :rand-bytes enc dec "pwd" "pwd" "!pwd")))]))
 
    (testing "Encryption with symmetric key"
      (let [enc (fn [ba-cnt key-sym opts] (tempel/encrypt-with-symmetric-key ba-cnt key-sym (merge {}               opts)))
@@ -815,7 +816,7 @@
         (is (:passed? (combinatorial-roundtrip-tests! "roundtrip with 2 keypairs" :rand-bytes enc dec [kc1 kc2] [kc1 kc2] [kc1 kc3])))]))
 
    (testing "Encrypted keychains"
-     (let [enc (fn [kc  key-opts opts] (keys/keychain-encrypt kc  (merge {}               key-opts opts)))
+     (let [enc (fn [kc  key-opts opts] (keys/keychain-encrypt kc  (merge {:pbkdf-nwf 1}    key-opts opts))) ; Fast PBKDF
            dec (fn [ekc key-opts opts] (keys/keychain-decrypt ekc (merge {:return :_test} key-opts opts)))
            kc  (keys/keychain {:symmetric-keys      [:random :random]
                                :asymmetric-keypairs [:rsa-1024 :dh-1024 :ec-secp256r1]})]
@@ -849,14 +850,13 @@
               key-sym  (keys/keychain {:only? true :symmetric-keys [:random]})
               !key-sym (keys/keychain {:only? true :symmetric-keys [:random]})]
 
-          (binding [tempel/*config* (merge tempel/*config* {:pbkdf-nwf :ref-10-msecs})]
-            (every? :passed?
-              (for [[key-opts !key-opts]
-                    [[{:password  "pwd"} {:password  "!pwd"}]
-                     [{:key-sym  ba-key} {:key-sym  ba-!key}]
-                     [{:key-sym key-sym} {:key-sym !key-sym}]]]
+          (every? :passed?
+            (for [[key-opts !key-opts]
+                  [[{:password  "pwd"} {:password  "!pwd"}]
+                   [{:key-sym  ba-key} {:key-sym  ba-!key}]
+                   [{:key-sym key-sym} {:key-sym !key-sym}]]]
 
-                (combinatorial-roundtrip-tests! "keychain roundtrip" kc enc dec key-opts key-opts !key-opts)))))]))
+              (combinatorial-roundtrip-tests! "keychain roundtrip" kc enc dec key-opts key-opts !key-opts))))]))
 
    (testing "Signing"
      (let [sig (fn [ba-cnt    key-prv opts] (tempel/sign   ba-cnt    key-prv (merge {}               opts)))
