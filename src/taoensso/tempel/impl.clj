@@ -859,6 +859,9 @@
               (.getPrivate ^java.security.KeyPair x-key)
               (.getPublic  ^java.security.KeyPair x-key))
 
+            (and (enc/bytes? x-key) (nil? ?key-algo)) ; Never guess the algo
+            (truss/ex-info! "Can't use encoded key bytes without their key algorithm: give a `KeyPair` or `java.security.Key`, or add the bytes to a `KeyChain` with `:key-algo`" {})
+
             (enc/bytes? x-key)
             (let [kf (as-key-factory ?key-algo)]
               (try
