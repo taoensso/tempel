@@ -421,6 +421,7 @@
      [(is (= (ckids (keys/keychain-ckeys kc1 [:symmetric :key-sym])) ["4" "3" "2" "1"]))
       (is (= (ckids (keys/keychain-ckeys kc2 [:symmetric :key-sym])) ["3" "1" "2"]))
       (is (= (get @kc2 "4") {}) "Key removal keeps key-id entry")
+      (is (throws? :ex-info "must return an integer" (keys/keychain-update-priority kc1 "1" (constantly nil))))
 
       (is (= (enc/map-vals :priority @(do                                 kc2)) {"1" 0, "2" -99, "3" 2, "4" nil}))
       (is (= (enc/map-vals :priority @(keys/keychain-normalize-priorities kc2)) {"1" 1, "2"   0, "3" 2, "4" nil}))

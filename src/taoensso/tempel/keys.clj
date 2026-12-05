@@ -430,9 +430,11 @@
   (keychain-update keychain false
     (fn [mkc]
       (if-let [mkc-entry (get mkc key-id)]
-        (assoc mkc key-id
-          (assoc mkc-entry :priority
-            (update-fn (get mkc-entry :priority 0))))
+        (let [priority (update-fn (get mkc-entry :priority 0))]
+          (when-not (integer? priority)
+            (truss/ex-info! "`keychain-update-priority` update-fn must return an integer"
+              {:key-id key-id, :returned {:value priority, :type (type priority)}}))
+          (assoc mkc key-id (assoc mkc-entry :priority priority)))
         mkc))))
 
 (defn ^:public keychain-normalize-priorities
