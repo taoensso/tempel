@@ -179,7 +179,7 @@
   Config options (2) act as the default over which call options (1) will be merged.
   So these are equivalent:
 
-    (binding [*config* <your-opts>)]
+    (binding [*config* (merge *config* <your-opts>)]
       (encrypt-with-password ba-content password {}))
 
     (encrypt-with-password ba-content password <your-opts>)

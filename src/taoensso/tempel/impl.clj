@@ -622,7 +622,7 @@
   Compare:
     (keypair-create :rsa-2048) ; Slow, keypair generated on demand
     ;; vs
-    (defonce kpc (keypair-create {:buffer-len 128, :n-threads [:perc 10]}))
+    (defonce kpc (keypair-creator {:buffer-len 128, :n-threads [:perc 10]}))
     (kpc :rsa-2048) ; Slow first call, keypair generated on demand
     (kpc :rsa-2048) ; Fast subsequent calls, will use cache of up to
                     ; 128 pre-generated keypairs
