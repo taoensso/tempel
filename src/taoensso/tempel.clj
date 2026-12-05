@@ -387,7 +387,7 @@
   have elapsed before returning result. Can be useful for protection against
   timing attacks, etc:
     (with-min-runtime 2000 <variable-time-form>)"
-  [msecs form] `(with-min-runtime* ~(enc/as-pos-int msecs) (fn [] ~form)))
+  [msecs form] `(with-min-runtime* (enc/as-pos-int ~msecs) (fn [] ~form)))
 
 (comment (with-min-runtime 2000 (do (println "running") (Thread/sleep 1000) :done)))
 

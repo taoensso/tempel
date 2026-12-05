@@ -1174,3 +1174,8 @@
      (is (= (tempel/decrypt-with-2-keypairs    (b64 (:2kp-x25519  fx)) kc-b kc-b opts) exp) "2 keypairs: X25519")
      (is (= (tempel/signed                     (b64 (:sig-rsa     fx)) kc-a      opts) exp) "Signature: RSA")
      (is (= (tempel/signed                     (b64 (:sig-ed25519 fx)) kc-b      opts) exp) "Signature: Ed25519")]))
+
+(deftest _with-min-runtime
+  (let [ms 1]
+    [(is (= :ok (tempel/with-min-runtime ms :ok)) "Non-literal duration")
+     (is (throws? (tempel/with-min-runtime (- ms) :ok)))]))
