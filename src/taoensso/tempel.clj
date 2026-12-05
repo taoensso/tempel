@@ -253,12 +253,13 @@
 
     `:sig-algo` (relevant only when signing)
       ∈ #{*nil :sha-256-rsa :sha-512-rsa :sha-256-rsa-pss :sha-512-rsa-pss
-          :sha-256-ecdsa :sha-512-ecdsa :ed25519 :ml-dsa-65 :ml-dsa-87}
+          :sha-256-ecdsa :sha-512-ecdsa :ed25519 :ml-dsa-65 :ml-dsa-87
+          :ml-dsa-65-ed25519}
 
       The signature algorithm to use. Must suit the signing key's algorithm.
       Default: nil, meaning `:sha-256-rsa` for RSA keys, `:sha-256-ecdsa`
       for EC keys, `:ed25519` for Ed25519 keys, and the matching
-      `:ml-dsa-<n>` for ML-DSA keys.
+      `:ml-dsa-<n>` (or `:ml-dsa-65-ed25519`) for ML-DSA keys.
 
       The `-rsa-pss` algorithms may be preferred for RSA keys when policy
       requires RSA-PSS. NB older Tempel versions cannot verify them.
@@ -340,7 +341,7 @@
     `:require-pq?`
       When true, every public-key encryption or signature involved in an
       operation must use a post-quantum key (`:ml-kem-<n>`, `:ml-kem-768-x25519`,
-      `:ml-dsa-<n>`), else throws. This covers:
+      `:ml-dsa-<n>`, `:ml-dsa-65-ed25519`), else throws. This covers:
         - The receiver's key, any sender's copy, and the signature
           (incl. signed encryption, in every read role).
         - Any backup copy (see `:backup-key`), when writing, and when
@@ -447,7 +448,7 @@
     `:has-hmac?`       - Does data have embedded HMAC?
     `:has-backup-key?` - Can data be decrypted with a secondary (backup) key?
     `:sender-readable?` - Can data be decrypted by its sender? (signed encryption)
-    `:key-algo`        - ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n>}
+    `:key-algo`        - ∈ #{:rsa-<nbits> :dh-<nbits> :ec-<curve> :x25519 :ed25519 :ml-kem-<n> :ml-kem-768-x25519 :ml-dsa-<n> :ml-dsa-65-ed25519}
     `:version`         - Integer version of data format (1, 2, etc.).
     `:kind`            - ∈ #{:encrypted-with-symmetric-key
                              :encrypted-with-password
@@ -1474,10 +1475,11 @@
 
   Takes a `KeyChain` (see `keychain`) or `KeyPair` (see `keypair-create`).
   Key algorithm must support signatures.
-  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
+  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`,
+  `:ml-dsa-65-ed25519` (hybrid, unforgeable while either ML-DSA-65 or Ed25519 holds).
 
-  `:ml-dsa-<n>` (post-quantum) needs JVM support, see `keychain`.
-  NB older Tempel versions cannot verify it.
+  `:ml-dsa-<n>` and `:ml-dsa-65-ed25519` (post-quantum) need JVM support, see
+  `keychain`. NB older Tempel versions cannot verify them.
 
   Signing      uses signer's asymmetric private key.
   Verification uses signer's asymmetric public  key.
@@ -1492,7 +1494,7 @@
     And see `*config*` for details:
       `hash-algo`, `sig-algo`, `embed-key-ids?`, `require-pq?`.
       Signing never uses `:md5` or `:sha-1`, these are upgraded to `:sha-256`.
-      `:ml-dsa-<n>` keys always use `:sha-512`."
+      ML-DSA keys (incl. hybrid) always use `:sha-512`."
 
   #_(df/reference-data-formats :signed-v1)
   {:arglists
@@ -1566,7 +1568,8 @@
 
   Takes a `KeyChain` (see `keychain`) or `KeyPair` (see `keypair-create`).
   Key algorithm must support signatures.
-  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
+  Suitable algorithms: `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`,
+  `:ml-dsa-65-ed25519`.
 
   Signed data specifies its own algorithms. Throws on data that doesn't
   meet `:require-pq?` (see `*config*`).
@@ -1624,28 +1627,27 @@
 
 ;;;; Signed encryption API
 
-(let [ba-hybrid-label (bytes/str->utf8-ba "Tempel ML-KEM-768-X25519 v1")]
-  (defn- key-fp
-    "Returns SHA-512 byte[] of canonical DER SubjectPublicKeyInfo (hybrid KEMs:
-    label and canonical public key), identifying given public `ChainKey`."
-    ^bytes [ckey-pub]
-    (let [{:keys [key-pub key-algo]} @ckey-pub]
-      (enc/cond
-        (instance? java.security.interfaces.ECPublicKey key-pub)
-        (impl/hash-ba-concat :sha-512 (impl/ec-pub-spki key-pub)) ; Providers vary (e.g. compressed points)
+(defn- key-fp
+  "Returns SHA-512 byte[] of canonical DER SubjectPublicKeyInfo (hybrids:
+  label and canonical public key), identifying given public `ChainKey`."
+  ^bytes [ckey-pub]
+  (let [{:keys [key-pub key-algo]} @ckey-pub]
+    (enc/cond
+      (instance? java.security.interfaces.ECPublicKey key-pub)
+      (impl/hash-ba-concat :sha-512 (impl/ec-pub-spki key-pub)) ; Providers vary (e.g. compressed points)
 
-        (impl/hybrid-kem? key-algo)
-        (impl/hash-ba-concat :sha-512 ba-hybrid-label (.getEncoded ^java.security.PublicKey key-pub))
+      (impl/hybrid? key-algo)
+      (impl/hash-ba-concat :sha-512 (impl/hybrid-label key-algo) (.getEncoded ^java.security.PublicKey key-pub))
 
-        :let [fmt (.getFormat  ^java.security.PublicKey key-pub)
-              ba  (.getEncoded ^java.security.PublicKey key-pub)]
+      :let [fmt (.getFormat  ^java.security.PublicKey key-pub)
+            ba  (.getEncoded ^java.security.PublicKey key-pub)]
 
-        (and (= fmt "X.509") ba (pos? (alength ba)))
-        (impl/hash-ba-concat :sha-512 ba)
+      (and (= fmt "X.509") ba (pos? (alength ba)))
+      (impl/hash-ba-concat :sha-512 ba)
 
-        :else
-        (truss/ex-info! "Public key needs X.509 (SubjectPublicKeyInfo) encoding, unsupported by its provider"
-          {:key-algo key-algo, :format fmt})))))
+      :else
+      (truss/ex-info! "Public key needs X.509 (SubjectPublicKeyInfo) encoding, unsupported by its provider"
+        {:key-algo key-algo, :format fmt}))))
 
 (let [ba-label      (bytes/str->utf8-ba "Tempel signed-with-keypairs v1")
       ba-key1-label (bytes/str->utf8-ba "Tempel signed-with-keypairs v1 key1")]
@@ -1700,7 +1702,8 @@
   Takes `KeyChain`s (see `keychain`) and/or `KeyPair`s (see `keypair-create`):
     `:from` - Sender's private key AND its public key (same `KeyChain` entry
               or `KeyPair`), with signature support:
-              `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`.
+              `:rsa-<nbits>`, `:ec-<curve>`, `:ed25519`, `:ml-dsa-65`, `:ml-dsa-87`,
+              `:ml-dsa-65-ed25519`.
     `:to`   - Receiver's public key, with asymmetric cipher support:
               `:rsa-<nbits>`, `:x25519`, `:ml-kem-768`, `:ml-kem-1024`, `:ml-kem-768-x25519`.
 

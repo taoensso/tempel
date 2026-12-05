@@ -292,6 +292,50 @@
           (is (throws? :ex-info "Unexpected signature algorithm" (tempel/sign cnt kp-ed {:sig-algo algo})))
           (is (throws? (ver (tempel/sign cnt kp-ed) kp)) "PQ-only verification")])])))
 
+(deftest _hybrid-sig
+  (when (jca? "ML-DSA-65")
+    (let [algo :ml-dsa-65-ed25519
+          [kp d65 ed] (map tempel/keypair-create [algo :ml-dsa-65 :ed25519])
+          cnt  (as-ba "cnt")
+          ver  (fn [ba key & [opts]] (tempel/signed ba key (assoc opts :return :ba-content)))
+          ba-s (tempel/sign cnt kp {:require-pq? true})
+          kc   (tempel/keychain {:only? true, :asymmetric-keypairs [:ml-kem-768-x25519 algo]})
+          pub  (tempel/keychain-thaw-public (tempel/keychain-freeze-public kc))]
+
+      [(testing "Roundtrip, both halves required" ; ML-DSA-65 (3309 bytes) || Ed25519 (64 bytes)
+         (let [n    (alength ^bytes ba-s) ; Signature, then reserved byte
+               flip #(doto (aclone ^bytes ba-s) (aset-byte % (unchecked-byte (bit-not (aget ^bytes ba-s (int %))))))
+               sig  (impl/signature-create algo algo kp cnt)
+               ok?  #(impl/signature-verify algo algo kp cnt %)]
+           [(is (ba= cnt (ver ba-s kp {:require-pq? true})))
+            (is (nil? (ver ba-s (tempel/keypair-create algo))) "Wrong key")
+            (is (nil? (ver (flip (- n 1 3373)) kp)) "ML-DSA-65 half")
+            (is (nil? (ver (flip (- n 2))      kp)) "Ed25519 half")
+            (is (ok? sig))
+            (is (not (ok? (java.util.Arrays/copyOf      ^bytes sig 3309))))
+            (is (not (ok? (java.util.Arrays/copyOfRange ^bytes sig 3309 3373))))]))
+
+       (testing "No mixing with pure ML-DSA-65 or Ed25519" ; [kid -128] = key-algo, nil key-id; [4 sid] = sha-512, sig-algo
+         [(is (throws? :ex-info "Unexpected signature algorithm" (ver (relabel ba-s [4 11] [4 9]) kp)))
+          (is (throws? :ex-info "Unexpected signature algorithm" (ver (relabel ba-s [4 11] [4 8]) kp)))
+          (is (nil? (ver (-> (tempel/sign cnt d65) (relabel [16 -128] [20 -128]) (relabel [4 9] [4 11])) kp)) "Pure ML-DSA-65 signature")
+          (is (every? (fn [[ba k]] (throws? (ver ba k))) [[(tempel/sign cnt d65) kp] [(tempel/sign cnt ed) kp] [ba-s d65] [ba-s ed]]))
+          (is (every? (fn [[k a]] (throws? :ex-info "Unexpected signature algorithm" (tempel/sign cnt k {:sig-algo a})))
+                [[kp :ml-dsa-65] [kp :ed25519] [d65 algo] [ed algo]]))])
+
+       (testing "`KeyChain` and signed encryption"
+         (let [ba-key (byte-array (range 32))
+               ba-enc (tempel/encrypt-signed-with-keypairs cnt {:from kc, :to pub, :require-pq? true})]
+           [(let [kc* (tempel/keychain-decrypt (tempel/keychain-encrypt kc {:key-sym ba-key}) {:key-sym ba-key})]
+              (is (= [kc (hash kc)] [kc* (hash kc*)]) "Private freeze/thaw"))
+            (is (enc/submap? @kc @pub) "Public freeze/thaw")
+            (is (= algo (:key-algo (tempel/public-data (tempel/sign cnt kc)))))
+            (is (ba= cnt (ver (tempel/sign cnt kc) pub {:require-pq? true})))
+            (is (ba= cnt (tempel/decrypt-signed-with-keypairs ba-enc {:as-receiver kc, :from pub, :require-pq? true})))
+            (is (ba= cnt (tempel/decrypt-signed-with-keypairs ba-enc {:as-sender kc, :require-pq? true})))
+            (is (throws? :ex-info "Failed to verify"
+                  (tempel/decrypt-signed-with-keypairs ba-enc {:as-receiver kc, :from (tempel/keypair-create algo)})) "Other sender")]))])))
+
 (deftest _signed-with-keypairs
   (when (and (jca? "ML-KEM-768") (jca? "ML-DSA-65"))
     (let [kc   #(tempel/keychain {:only? true, :asymmetric-keypairs %&})

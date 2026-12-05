@@ -634,9 +634,9 @@
     - Asymmetric: a complete (private AND public) keypair of the same algo,
       or of an at least as strong post-quantum algo of the same family
       (e.g. `:ml-kem-1024` or `:ml-kem-768-x25519` for `:ml-kem-768`).
-      So a pure ML-KEM keypair at least as strong counts as present for
-      `:ml-kem-768-x25519`: to move to the hybrid, add it with
-      `keychain-add-asymmetric-keypair`.
+      So a pure ML-KEM or ML-DSA keypair at least as strong counts as present
+      for `:ml-kem-768-x25519` or `:ml-dsa-65-ed25519`: to move to the hybrid,
+      add it with `keychain-add-asymmetric-keypair`.
 
   New post-quantum and symmetric keys get priority above all existing keys,
   new classical keys below them, each in configured order (later = preferred).

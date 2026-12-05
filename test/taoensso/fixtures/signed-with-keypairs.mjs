@@ -3,7 +3,8 @@
 // `:encrypted-signed-with-keypairs-v1` format from Tempel's
 // `df/reference-data-formats`, with a sender's copy and a backup copy.
 // `:encrypted-other-akm` is a negative fixture: its signature commits to
-// key1 under another AKM, so no reader may accept it.
+// key1 under another AKM, so no reader may accept it. The hybrid signing key
+// `ml-dsa-65-ed25519` is an ML-DSA-65 and an Ed25519 keypair, both signing.
 //
 // Exports ML-KEM private keys in expanded form (which every JDK with ML-KEM
 // reads) via OpenSSL 3.5+ CLI (`$OPENSSL`, else `openssl` on PATH).
@@ -30,9 +31,9 @@ const head = utf8('TPL');
 
 // Wire ids, see Tempel's `df` namespace
 const ENV  = {'1kp-hybrid': 3, '1kp-simple': 4, 'signed-with-keypairs': 11};
-const KEY  = {x25519: 13, ed25519: 14, 'ml-kem-768': 15, 'ml-dsa-65': 16, 'ml-kem-1024': 17, 'ml-dsa-87': 18};
+const KEY  = {x25519: 13, ed25519: 14, 'ml-kem-768': 15, 'ml-dsa-65': 16, 'ml-kem-1024': 17, 'ml-dsa-87': 18, 'ml-dsa-65-ed25519': 20};
 const ASYM = {x25519: 2, 'ml-kem-768': 3, 'ml-kem-1024': 4};
-const SIG  = {ed25519: 8, 'ml-dsa-65': 9, 'ml-dsa-87': 10};
+const SIG  = {ed25519: 8, 'ml-dsa-65': 9, 'ml-dsa-87': 10, 'ml-dsa-65-ed25519': 11};
 const SHA256 = 3, AES128 = 1, AES256 = 2;
 
 // Tempel key derivation constants, see Tempel's `impl` namespace
@@ -55,8 +56,17 @@ const LABEL = {receiver: 'Tempel signed-with-keypairs v1 receiver',
                sender:    'Tempel signed-with-keypairs v1 sender',
                backup:    'Tempel signed-with-keypairs v1 backup'};
 
+const HYBRID = 'ml-dsa-65-ed25519', HYBRID_LABEL = utf8('Tempel ML-DSA-65-Ed25519 v1');
+const keypair = algo => {
+  if (algo !== HYBRID) return crypto.generateKeyPairSync(algo);
+  const [m, e] = ['ml-dsa-65', 'ed25519'].map(a => crypto.generateKeyPairSync(a));
+  return {publicKey: [m.publicKey, e.publicKey], privateKey: [m.privateKey, e.privateKey]};
+};
+
 const spki = k => k.export({type: 'spki', format: 'der'});
-const fp   = k => crypto.createHash('sha512').update(spki(k)).digest();
+const raw  = k => { const jwk = k.export({format: 'jwk'}); return Buffer.from(jwk.pub ?? jwk.x, 'base64url'); };
+const pub  = k => Array.isArray(k) ? cat(...k.map(raw)) : spki(k); // Hybrid: raw ML-DSA-65 || raw Ed25519
+const fp   = k => crypto.createHash('sha512').update(Array.isArray(k) ? cat(HYBRID_LABEL, pub(k)) : spki(k)).digest();
 
 // ECIES X25519: HKDF-SHA-256 binding ephemeral SPKI, AES-256-GCM with zero IV and role AAD
 const wrapX25519 = (pub, ba, role) => {
@@ -98,10 +108,11 @@ const transcript = (...fields) => cat(...fields.flatMap(f => {
 }));
 
 const sign = (algo, prv, ba) =>
+  algo === HYBRID ? cat(...prv.map(k => crypto.sign(null, cat(HYBRID_LABEL, ba), k))) : // ML-DSA-65 || Ed25519
   crypto.sign(null, algo === 'ed25519' ? ba : cat(utf8(`Tempel ${algo.toUpperCase()} v1`), ba), prv);
 
 const fixture = (file, comment, kem, sig) => {
-  const [bob, alice, aliceRead, backup] = [kem, sig, kem, kem].map(a => crypto.generateKeyPairSync(a));
+  const [bob, alice, aliceRead, backup] = [kem, sig, kem, kem].map(keypair);
   const cnt = utf8('Signed for Bob'), aad = utf8('Tempel fixture AAD'), akm = utf8('Tempel fixture AKM');
   const pq  = kem !== 'x25519';
 
@@ -138,7 +149,7 @@ const fixture = (file, comment, kem, sig) => {
   fs.writeFileSync(file, `;; ${comment}\n{` + [
     [':receiver-private',    prv(bob.privateKey)],
     [':receiver-public',     b64(spki(bob.publicKey))],
-    [':sender-public',       b64(spki(alice.publicKey))],
+    [':sender-public',       b64(pub(alice.publicKey))],
     [':sender-read-private', prv(aliceRead.privateKey)],
     [':sender-read-public',  b64(spki(aliceRead.publicKey))],
     [':backup-private',      prv(backup.privateKey)],
@@ -150,3 +161,4 @@ const by = `Node.js ${process.version} (OpenSSL ${process.versions.openssl}), se
 fixture('signed-with-keypairs.edn',         `X25519 + Ed25519: ${by}`,           'x25519',      'ed25519');
 fixture('signed-with-keypairs-pq.edn',      `ML-KEM-768 + ML-DSA-65: ${by}`,     'ml-kem-768',  'ml-dsa-65');
 fixture('signed-with-keypairs-pq-1024.edn', `ML-KEM-1024 + ML-DSA-87: ${by}`,    'ml-kem-1024', 'ml-dsa-87');
+fixture('signed-with-keypairs-pq-hybrid.edn', `ML-KEM-768 + ML-DSA-65-Ed25519: ${by}`, 'ml-kem-768', 'ml-dsa-65-ed25519');
