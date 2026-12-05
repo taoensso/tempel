@@ -313,7 +313,8 @@
            {:keys [keychain changed? key-id]} (add-key kc key {:return :map})]
        [(is changed?)
         (is (contains? @keychain key-id))
-        (is (not= kc    keychain))]))
+        (is (not= kc    keychain))
+        (is (= "x" (:key-id (add-key kc key {:key-id "x", :return :map}))) "Given key id")]))
 
    (is (keys/keychain? (keys/keychain)))
    (is (= (kci (keys/keychain {:empty? true}))                                             {:secret? false}))

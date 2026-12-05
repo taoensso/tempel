@@ -308,8 +308,6 @@
 
 ;;;; KeyChain public utils
 
-(defn- auto-key-id! [v_ mkc] (vreset! v_ (mkc-next-key-id mkc)))
-
 (defn ^:public keychain-add-symmetric-key
   "Produces a ?new `KeyChain` that contains the given symmetric key.
 
@@ -326,13 +324,12 @@
 
   (have? keychain? keychain)
 
-  (let [auto-key-id_ (volatile! nil)
+  (let [key-id (have string? (or key-id (mkc-next-key-id @keychain)))
         kc1 keychain
         kc2
         (keychain-update kc1 false
           (fn [mkc]
-            (let [key-id   (have string? (or key-id (auto-key-id! auto-key-id_ mkc)))
-                  ckey     (-chainkey :sym :symmetric nil key-id x-key)
+            (let [ckey     (-chainkey :sym :symmetric nil key-id x-key)
                   priority (or priority (mkc-top-priority mkc))]
               (assoc mkc key-id
                 {:key-algo :symmetric, :priority priority, :key-sym ckey}))))]
@@ -340,9 +337,7 @@
     (case return
       :keychain kc2
       :map
-      (enc/assoc-some
-        {:keychain kc2, :changed? (not (identical? kc1 kc2))}
-        :key-id @auto-key-id_)
+      {:keychain kc2, :changed? (not (identical? kc1 kc2)), :key-id key-id}
 
       (truss/unexpected-arg! return
         {:expected #{:keychain :map}
@@ -391,13 +386,12 @@
 
         {:keys [key-algo key-prv key-pub]} (impl/keypair-info keypair)
 
-        auto-key-id_ (volatile! nil)
+        key-id (have string? (or key-id (mkc-next-key-id @keychain)))
         kc1 keychain
         kc2
         (keychain-update keychain false
           (fn [mkc]
-            (let [key-id   (have string? (or key-id (auto-key-id! auto-key-id_ mkc)))
-                  priority (or priority (mkc-top-priority mkc))]
+            (let [priority (or priority (mkc-top-priority mkc))]
               (assoc mkc key-id
                 (enc/assoc-some
                   {:key-algo key-algo, :priority priority}
@@ -407,9 +401,7 @@
     (case return
       :keychain kc2
       :map
-      (enc/assoc-some
-        {:keychain kc2, :changed? (not (identical? kc1 kc2))}
-        :key-id @auto-key-id_)
+      {:keychain kc2, :changed? (not (identical? kc1 kc2)), :key-id key-id}
 
       (truss/unexpected-arg! return
         {:expected #{:keychain :map}
