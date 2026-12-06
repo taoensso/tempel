@@ -2,7 +2,7 @@ This project uses [**Break Versioning**](https://www.taoensso.com/break-versioni
 
 ---
 
-# `v1.3.0-SNAPSHOT` (2026-12-06)
+# `v1.3.0-alpha1` (2026-12-06)
 
 - **Dependency**: [on Clojars](https://clojars.org/com.taoensso/tempel/versions/1.3.0-alpha1)
 - **Versioning**: [Break Versioning](https://www.taoensso.com/break-versioning)
