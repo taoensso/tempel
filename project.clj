@@ -1,6 +1,6 @@
 (defproject com.taoensso/tempel "1.3.0-alpha1"
   :author "Peter Taoussanis <https://www.taoensso.com>"
-  :description "Data security framework for Clojure"
+  :description "High-level data security framework for Clojure"
   :url "https://www.taoensso.com/tempel"
 
   :license

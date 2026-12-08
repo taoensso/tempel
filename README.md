@@ -6,7 +6,7 @@
 
 # Tempel
 
-### Data security framework for Clojure
+### High-level data security framework for Clojure
 
 **Tempel** is a lightweight encryption *framework* that wraps the JVM's native crypto facilities to provide a **particularly high-level Clojure API** for easily protecting your users' data.
 
