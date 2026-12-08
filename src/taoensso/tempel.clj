@@ -124,6 +124,10 @@
   When an AKM is provided to an API function (e.g. `encrypt-with-X`), the same
   AKM *must* be provided to the function's complement (e.g. `decrypt-with-X`).
 
+  For the primary key, a per-call `:ba-akm` replaces any `:ba-akm` in
+  `*config*` (for backup copies see `:backup-key`). AKM isn't password-stretched.
+  When relying on it for secrecy, use a high-entropy value such as 32 random bytes.
+
   In some contexts, an AKM may also be known as \"Shared Keying Material\" (SKM).
 
   Examples of common AKM content:

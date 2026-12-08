@@ -93,13 +93,40 @@ Benchmark on your own hardware, allowing for concurrent logins. Tempel stores th
 
 # Can I use SSO or MFA with Tempel?
 
-**Yes**, but authenticating a user and decrypting their data are separate steps.
+Yes. There are two questions here. **Who can sign in?** Your application decides that. **Who can unlock the user's keychain?** That depends on which secrets you used to encrypt it.
 
-With **SSO** (e.g. OpenID Connect), a successful login doesn't by itself provide a decryption key. A simple approach is to ask for a separate password to unlock the user's `KeyChain`. Alternatively, your application can manage the encryption keys and grant access after SSO login, though this means the application can decrypt data without the user. Don't use access tokens or ID tokens as encryption keys: they can expire or change.
+## Signing in
 
-With **MFA**, check both the password and the second factor before granting access or putting the decrypted `KeyChain` in a session. Tempel can handle the password check as in the [login example](./2-Examples#log-in); use your authentication library/provider to verify the second factor.
+With **single sign-on (SSO)**, your provider tells you who signed in. You can then ask the user for a separate password to unlock their `KeyChain`. Or your app can hold the key and grant access after login, in which case the app can also decrypt the data without the user. Access tokens and ID tokens can change or expire, so they're unsuitable as encryption keys.
 
-For TOTP, you can store the long-lived TOTP secret inside the user's encrypted data and check the code after decryption. The short-lived code itself isn't suitable as an encryption password. This protects login, but doesn't add a second factor to offline decryption of a stolen password-encrypted keychain.
+With **multi-factor authentication (MFA)**, the [login example](./2-Examples#log-in) can check the password and your authentication provider can check a second factor for the same account (e.g. a passkey or an authenticator app's code). Limit attempts at both steps. Only start the session or return the unlocked keychain after both checks pass.
+
+Someone who steals a copy of a password-encrypted keychain can still open it with the password. They never face your login prompt. If the keychain also contains the secret that generates the user's TOTP codes, they can generate those codes too.
+
+## Unlocking the keychain
+
+One `KeyChain` can have several ways to unlock it. For example, [members of an organization](./2-Examples#share-an-organizations-keychain) can each use their own private key. Or one user can unlock a keychain with a password and [either their laptop or their phone](./2-Examples#unlock-one-keychain-from-several-devices).
+
+Suppose you want to require **both a password and one device**. Generate a secret once with `(tempel/rand-ba 32)` and keep it on the device, separate from the encrypted keychain and its backups. Pass those same bytes as [additional keying material](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/api/taoensso.tempel#help:akm) (`:ba-akm`) each time you encrypt or decrypt the keychain. A rotating login code won't work here because its value changes.
+
+```clojure
+(defn unlock-opts [password device-secret]
+  (when-not (and (bytes? device-secret) (= 32 (alength ^bytes device-secret)))
+    (throw (ex-info "Missing or invalid device secret" {})))
+  {:password password :ba-akm device-secret})
+
+;; At enrollment
+(def encrypted-kc
+  (tempel/keychain-encrypt kc (assoc (unlock-opts password device-secret) :backup-key nil)))
+
+;; At login, read the secret from the device again
+(tempel/keychain-decrypt encrypted-kc (unlock-opts password device-secret))
+```
+
+- **Changing the password.** Supply the device secret again when you save the keychain. Leaving it out can create a password-only copy. Older password-only copies, including those in database backups, still hold the same keys.
+- **Losing the device.** The example turns off backup recovery, so losing the password or the only copy of the device secret means losing access. If you enable a `:backup-key`, its holder can recover the keychain without the user's password or the device secret passed above.
+
+A trusted key service can also release a user's secret after MFA. Some passkeys can produce secret bytes using the [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension). Use the same passkey and PRF input each time.
 
 # How fast is Tempel?
 

@@ -79,6 +79,8 @@ See the `*config*` [docstring](https://cljdoc.org/d/com.taoensso/tempel/CURRENT/
 
 ## Log in
 
+For a login that also requires a second factor, see the [MFA FAQ](./3-FAQ#can-i-use-sso-or-mfa-with-tempel).
+
 ```clojure
 (defonce password-rate-limiter
   ;; Basic in-memory rate limiter to help protect against brute-force
@@ -413,6 +415,58 @@ Create one shared `KeyChain`, then encrypt a copy for each member using their tr
 Repeat `keychain-encrypt` with the same `org-keychain` for each member. Keep these encrypted copies in trusted storage: public-key encryption alone doesn't prove who shared the keychain.
 
 Anyone with the shared keychain can read and write the shared data. Removing their encrypted copy won't revoke keys they've already obtained; to exclude a former member from future data, use a new shared keychain and distribute it only to remaining members.
+
+### Unlock one keychain from several devices
+
+A user wants to unlock one encrypted `KeyChain` with a password and **either their laptop or their phone**. Give each device an encrypted copy of the same random secret. Either device can then supply the secret that Tempel needs alongside the password (`:ba-akm`). When the password changes, save the keychain with the new password and the same secret. The phone's copy of the secret still works, even if the phone was offline during the change.
+
+This example runs both devices on one JVM. In an application, each device keeps its own private encryption key. Before adding a device, check that the user may add it and that the public key belongs to that device. Store only encrypted copies of the account secret.
+
+```clojure
+(let [kc     (tempel/keychain)
+      device-opts {:only? true :asymmetric-keypairs [:ml-kem-768-x25519]}
+      laptop (tempel/keychain device-opts)
+      phone  (tempel/keychain device-opts)
+      public-part (comp tempel/keychain-thaw-public tempel/keychain-freeze-public)
+      phone-public (public-part phone)
+      seal   (fn [keychain password secret]
+               (when-not (and (bytes? secret) (= 32 (alength ^bytes secret)))
+                 (throw (ex-info "Missing or invalid account secret" {})))
+               (tempel/keychain-encrypt keychain
+                 {:password password :ba-akm secret :backup-key nil}))
+      unlock (fn [encrypted password secret]
+               (tempel/keychain-decrypt encrypted {:password password :ba-akm secret}))
+      wrap   (fn [secret public-key]
+               (tempel/encrypt-with-1-keypair secret public-key {:backup-key nil}))
+
+      ;; Enroll the laptop.
+      secret      (tempel/rand-ba 32)
+      encrypted   (seal kc "old password" secret)
+      laptop-copy (wrap secret (public-part laptop))
+
+      ;; Unlock on the laptop, then enroll the phone without rewriting the keychain.
+      from-laptop (tempel/decrypt-with-1-keypair laptop-copy laptop)
+      unlocked    (or (unlock encrypted "old password" from-laptop)
+                      (throw (ex-info "Could not unlock keychain" {})))
+      phone-copy  (wrap from-laptop phone-public)
+
+      ;; Change the password. Keep both device copies.
+      changed     (seal unlocked "new password" from-laptop)
+
+      ;; Retire the laptop. Only the phone's public key is needed for its new copy.
+      new-secret  (tempel/rand-ba 32)
+      retired     (seal unlocked "new password" new-secret)
+      new-phone-copy (wrap new-secret phone-public)
+      from-phone  (fn [copy] (tempel/decrypt-with-1-keypair copy phone))]
+  [(= kc (unlock changed   "new password" (from-phone phone-copy)))
+   (= kc (unlock retired   "new password" (from-phone new-phone-copy)))
+   (nil? (unlock retired   "new password" from-laptop))])
+;; => [true true true]
+```
+
+To remove the laptop, change the account secret. Just deleting the laptop's copy would let anyone who saved it keep using it. Save the new encrypted keychain and the remaining devices' copies of the new secret together, and only if the account hasn't changed since you unlocked it. Otherwise two updates can undo each other or leave users locked out.
+
+An old copy of the keychain still opens with its old password and account secret. If someone with the retired laptop could open that copy, they could have the data keys too. Rotate those keys before encrypting new data. This example turns off backup recovery, so losing the password or all enrolled devices means losing access.
 
 # Public data
 
